@@ -1170,13 +1170,27 @@ def test_10_v07_bnet_probe_cascade_and_3d_globe():
     gpeer["fire_event"]("PLAYER_LOGIN")
     gpeer["run_timers"](1.0)
     gns = gpeer["ns"]
-    for i in range(1, 36):
+    # First verify <= 16 peers (3-segment curved Bezier LOD) with orbs + trails
+    for i in range(1, 7):
         gns.Transport.peers[f"Ally{i:02d}"] = gpeer["lua"].table(
-            name=f"Ally{i:02d}", version="0.7.0", enc="8bit", items=100 + i, shared=i * 5,
-            lastSeen=gpeer["state"]["now"] - i, via=("bnet" if i <= 3 else "channel"),
+            name=f"Ally{i:02d}", version="0.7.2", enc="8bit", items=100 + i, shared=i * 5,
+            lastSeen=gpeer["state"]["now"] - i, via=("bnet" if i <= 2 else "channel"),
         )
     gns.UI.Show(gns.UI)
     assert gns.UI.frame._modeBtns.auto is not None and gns.UI.frame._modeBtns.bnet is not None
+    gns.MapUI.Layout(gns.MapUI)
+    assert gns.MapUI.activeCount == 6
+    gns.Fire(gns, "NET_FX", "tx", None, "BNET", 0)
+    gns.Fire(gns, "NET_FX", "rx", "Ally01", "P4", 80)
+    for _ in range(5):
+        gns.MapUI.Step(gns.MapUI, 0.06)
+
+    # Now expand to 35 peers (1-segment crowd LOD + overflowCount=3)
+    for i in range(7, 36):
+        gns.Transport.peers[f"Ally{i:02d}"] = gpeer["lua"].table(
+            name=f"Ally{i:02d}", version="0.7.2", enc="8bit", items=100 + i, shared=i * 5,
+            lastSeen=gpeer["state"]["now"] - i, via=("bnet" if i <= 3 else "channel"),
+        )
     gns.MapUI.Layout(gns.MapUI)
     assert gns.MapUI.overflowCount == 3, f"Expected overflowCount=3 for 35 peers, got {gns.MapUI.overflowCount}"
     yaw0 = gns.MapUI.yaw
@@ -1188,7 +1202,7 @@ def test_10_v07_bnet_probe_cascade_and_3d_globe():
     gns.Fire(gns, "NET_FX", "rx", "Ally01", "P4", 120)
     for _ in range(10):
         gns.MapUI.Step(gns.MapUI, 0.06)
-    print("  OK: 3D Globe (35 peers, overflow=3, 20 Hz throttle, live FX) verified")
+    print("  OK: 3D Globe (6-peer curved LOD + 35-peer crowd LOD, overflow=3, 20 Hz throttle, live FX) verified")
 
 
 def test_11_audit_fixes():

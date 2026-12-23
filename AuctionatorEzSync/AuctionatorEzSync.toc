@@ -3,7 +3,7 @@
 ## Title: Auctionator EzSync
 ## Notes: High-density P2P live auction price sharing for Auctionator on WoW: Forever, with a 3D Arcane Globe and ledger.
 ## Author: Mads
-## Version: 0.7.1
+## Version: 0.7.2
 ## X-License: MIT
 ## X-Curse-Project-ID: 1898249
 ## Dependencies: Auctionator
