@@ -1,4 +1,4 @@
--- AuctionatorShare: high-density pure Lua 5.1 binary/Base91 wire codec.
+-- AuctionatorEzSync: high-density pure Lua 5.1 binary/Base91 wire codec.
 -- Supports Auctionator plain ("<id>"), Forever suffix ("gr:<id>:<suffix>"), and ilvl gear ("g:<id>:<ilvl>") keys.
 local _, AS = ...
 
@@ -13,7 +13,7 @@ Codec.PROTO_VERSION = "P1"
 Codec.PROTO_V2 = "P2"
 Codec.PROTO_V3 = "P3"
 Codec.PROTO_V4 = "P4"
-Codec.EXPORT_PREFIX = "!AS1:"
+Codec.EXPORT_PREFIX = "!AEZ1:"
 Codec.KEY_PLAIN = 0
 Codec.KEY_SUFFIX = 1 -- Forever "gr:<id>:<suffix>"
 Codec.KEY_ILVL = 2   -- "g:<id>:<ilvl>"
@@ -1274,7 +1274,7 @@ function Codec.UnpackPacket(text)
 end
 
 ---------------------------------------------------------------------------
--- Clipboard export / import ("!AS1:" + Base91 + Fletcher-16 checksum)
+-- Clipboard export / import ("!AEZ1:" + Base91 + Fletcher-16 checksum)
 ---------------------------------------------------------------------------
 local function fletcher16(s)
     local sum1, sum2 = 0, 0
@@ -1303,7 +1303,7 @@ function Codec.ImportSnapshot(str)
     if type(str) ~= "string" then return nil, "not a string" end
     local trimmed = str:gsub("^[ \t\r\n]+", ""):gsub("[ \t\r\n]+$", "")
     if trimmed:sub(1, #Codec.EXPORT_PREFIX) ~= Codec.EXPORT_PREFIX then
-        return nil, "missing !AS1: prefix"
+        return nil, "missing !AEZ1: prefix"
     end
     local full, err = Codec.DecodeBase91(trimmed:sub(#Codec.EXPORT_PREFIX + 1))
     if not full then return nil, err end

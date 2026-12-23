@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Headless Lua 5.1 test suite and benchmark for AuctionatorShare v0.2.0."""
+"""Headless Lua 5.1 test suite and benchmark for AuctionatorEzSync v0.2.0."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 
 import lupa.lua51 as lupa
 
-ADDON_DIR = Path(__file__).resolve().parent.parent / "AuctionatorShare"
+ADDON_DIR = Path(__file__).resolve().parent.parent / "AuctionatorEzSync"
 LUA_FILES = ["Core.lua", "Codec.lua", "Bridge.lua", "Transport.lua", "MapUI.lua", "UI.lua"]
 WOW_FORBIDDEN_8BIT = {0x00, 0x0A, 0x0D, 0x25, 0x7C}
 
@@ -353,7 +353,7 @@ def make_peer(
     for fn in LUA_FILES:
         path = str(ADDON_DIR / fn).replace("\\", "/")
         loader = lua.eval(f'assert(loadfile("{path}"))')
-        loader("AuctionatorShare", ns)
+        loader("AuctionatorEzSync", ns)
 
     def fire_event(ev, *args):
         for fr in list(state["events"].get(ev, [])):
@@ -524,7 +524,7 @@ def test_1_codec_fuzz():
             assert stats.avgPerPacket >= 42.0, f"Expected higher P2 ascii density, got {stats.avgPerPacket:.1f}"
 
     exported = codec.ExportSnapshot(lua_recs)
-    assert exported.startswith("!AS1:")
+    assert exported.startswith("!AEZ1:")
     imported, err = codec.ImportSnapshot(exported)
     assert err is None and imported is not None
     got_imp = [
@@ -549,7 +549,7 @@ def test_2_two_peer_process_scan_presence_and_kpi():
     def bus(sender_name, prefix, raw_bytes, dist, target):
         nonlocal dropped, delivered, expected_items
         for pname, peer in peers.items():
-            if dist == "CHANNEL" and prefix == "AucShare":
+            if dist == "CHANNEL" and prefix == "AucEzSync":
                 is_p = (
                     raw_bytes.startswith(b"P1,")
                     or raw_bytes.startswith(b"P2,")
@@ -572,9 +572,9 @@ def test_2_two_peer_process_scan_presence_and_kpi():
     peers["Bob"] = bob
 
     for p in (alice, bob):
-        p["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+        p["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
         p["fire_event"]("PLAYER_LOGIN")
-        assert "AucShareLive1" in p["state"]["removed_channels"], "Channel should be hidden from chat frames!"
+        assert "AucEzSync1" in p["state"]["removed_channels"], "Channel should be hidden from chat frames!"
         p["run_timers"](4.5)
 
     # Confirm both peers passed E1 auto-probe and discovered each other via H1
@@ -661,7 +661,7 @@ def test_3_auto_probe_fallback():
     peers["Bob"] = bob
 
     for p in (alice, bob):
-        p["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+        p["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
         p["fire_event"]("PLAYER_LOGIN")
         p["run_timers"](4.5)
 
@@ -682,7 +682,7 @@ def test_3_auto_probe_fallback():
 def test_4_security_and_neutral_ah():
     print("[Test 4] Security (4x outlier guard, 5-strike 24h mute, Neutral AH pause)...")
     peer = make_peer("Guard", npc_faction="Neutral", map_id=1434, zone_text="Booty Bay")
-    peer["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+    peer["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
     peer["fire_event"]("PLAYER_LOGIN")
     peer["run_timers"](1.0)
 
@@ -719,13 +719,13 @@ def test_4_security_and_neutral_ah():
 def test_5_ui_smoke():
     print("[Test 5] UI + Leyline Map Smoke Test (surname, mask, BNet FX, 3 tabs, resize, scale)...")
     peer = make_peer("Ez", surname="Bankin")
-    peer["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+    peer["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
     peer["fire_event"]("PLAYER_LOGIN")
     peer["run_timers"](1.0)
 
     ns = peer["ns"]
     assert ns.PlayerName(ns) == "Ez Bankin"
-    peer["deliver_bytes"]("Ez Bankin-PvP", "AucShare", b"H1," + ns.MarketTag(ns).encode("latin-1") + b",0.5.0,8,10,0", "CHANNEL", 5)
+    peer["deliver_bytes"]("Ez Bankin-PvP", "AucEzSync", b"H1," + ns.MarketTag(ns).encode("latin-1") + b",0.5.0,8,10,0", "CHANNEL", 5)
     assert len(ns.Transport.GetOnlinePeers(ns.Transport)) == 0, "Self-echo must NOT create a peer!"
 
     ns.Transport.peers["Robina Hoodie"] = peer["lua"].table(
@@ -762,7 +762,7 @@ def test_5_ui_smoke():
     ns.UI.ShowExport(ns.UI)
     assert ns.UI.importFrame.IsShown(ns.UI.importFrame) is True
     exp_text = ns.UI.importFrame._edit.GetText(ns.UI.importFrame._edit)
-    assert exp_text.startswith("!AS1:")
+    assert exp_text.startswith("!AEZ1:")
     print("  OK: Ez Bankin self-echo ignored, no encoding UI, BNet FX + 3 tabs + resize + scale OK")
 
 
@@ -796,7 +796,7 @@ def test_6_p3_bnet_turbo_and_delta():
     peers_by_gid[202] = rob
 
     for peer in (ez, rob):
-        peer["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+        peer["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
         peer["fire_event"]("PLAYER_LOGIN")
         peer["run_timers"](1.0)
 
@@ -944,7 +944,7 @@ def test_7_p4_unified_bitstream():
 def test_8_ctl_byte_budget_pacer():
     print("[Test 8] ChatThrottleLib Byte-Budget Pacer (instant burst, 780 B/s sustained, FPS guard)...")
     peer = make_peer("Pacer")
-    peer["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+    peer["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
     peer["fire_event"]("PLAYER_LOGIN")
     peer["run_timers"](1.0)
     t = peer["ns"].Transport
@@ -970,7 +970,7 @@ def test_8_ctl_byte_budget_pacer():
         peer["state"]["clock"] += 0.25
         t.FlushAll(t)
     sustained_pkts = len(peer["state"]["sent_messages"]) - start_count
-    cost_per_pkt = 254 + len("AucShare") + 40
+    cost_per_pkt = 254 + len("AucEzSync") + 40
     sustained_bps = (sustained_pkts * cost_per_pkt) / 10.0
     print(f"  Sustained (60 FPS): {sustained_pkts} pkts / 10s = {sustained_bps:.0f} B/s (target <= 820 B/s)")
     assert 600.0 <= sustained_bps <= 820.0, f"Sustained BPS out of CTL range: {sustained_bps:.1f}"
@@ -997,7 +997,7 @@ def test_9_multipeer_s1_relay_and_bnet_sync():
 
     def chan_bus(sender_name, prefix, raw_bytes, dist, target):
         for pname, p in peers.items():
-            if dist == "CHANNEL" and prefix == "AucShare":
+            if dist == "CHANNEL" and prefix == "AucEzSync":
                 p["deliver_bytes"](sender_name, prefix, raw_bytes, dist, target)
 
     # 3 senders + 1 requester on hidden channel
@@ -1009,7 +1009,7 @@ def test_9_multipeer_s1_relay_and_bnet_sync():
         peers[nm] = p
 
     for p in peers.values():
-        p["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+        p["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
         p["fire_event"]("PLAYER_LOGIN")
     for p in peers.values():
         p["ns"].Transport.SendPresence(p["ns"].Transport, True)
@@ -1080,7 +1080,7 @@ def test_9_multipeer_s1_relay_and_bnet_sync():
     bpeers[101] = ez
     bpeers[202] = rob
     for p in (ez, rob):
-        p["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+        p["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
         p["fire_event"]("PLAYER_LOGIN")
         p["run_timers"](1.0)
     for p in (ez, rob):
@@ -1118,7 +1118,7 @@ def test_10_v07_bnet_probe_cascade_and_3d_globe():
         rob = make_peer("Robina Hoodie", bnet_bus=bnet_bus, bnet_friends=[{"name": "Ez Bankin", "gameID": 101}])
         peers_by_gid[101], peers_by_gid[202] = ez, rob
         for p in (ez, rob):
-            p["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+            p["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
             p["fire_event"]("PLAYER_LOGIN")
             p["run_timers"](1.0)
         want = "ascii" if mangle else "8bit"
@@ -1142,12 +1142,12 @@ def test_10_v07_bnet_probe_cascade_and_3d_globe():
 
     # B) Priority cascade modes: auto (NOT_ALLOWED_IN_CHANNEL -> Guild), bnet-only, guild-only, off
     p = make_peer("Cascade")
-    p["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+    p["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
     p["fire_event"]("PLAYER_LOGIN")
     p["run_timers"](1.0)
     ns = p["ns"]
     assert ns.db.settings.mode == "auto", f"Default mode should be auto, got {ns.db.settings.mode}"
-    p["fire_event"]("CHAT_MSG_CHANNEL_NOTICE", "NOT_ALLOWED_IN_CHANNEL", "", "", "", "", "", "", "", "AucShareLive1")
+    p["fire_event"]("CHAT_MSG_CHANNEL_NOTICE", "NOT_ALLOWED_IN_CHANNEL", "", "", "", "", "", "", "", "AucEzSync1")
     lbl, tone = ns.Transport.StatusLabel(ns.Transport)
     assert tone == "ok" and "Guild" in lbl, f"Expected Guild fallback label, got {lbl}"
     ns.db.settings.mode = "bnet"
@@ -1166,7 +1166,7 @@ def test_10_v07_bnet_probe_cascade_and_3d_globe():
 
     # C) 3D Arcane Globe with 35 peers (> MAX_NODES=32 -> overflow badge, 20 Hz throttle, drag spin)
     gpeer = make_peer("Ez", surname="Bankin")
-    gpeer["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+    gpeer["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
     gpeer["fire_event"]("PLAYER_LOGIN")
     gpeer["run_timers"](1.0)
     gns = gpeer["ns"]
@@ -1199,7 +1199,7 @@ def test_11_audit_fixes():
 
     def chan_bus(sn, pfx, raw, dist, tgt):
         for pn, pr in both.items():
-            if dist == "CHANNEL" and pfx == "AucShare":
+            if dist == "CHANNEL" and pfx == "AucEzSync":
                 pr["deliver_bytes"](sn, pfx, raw, dist, tgt)
 
     def bnet_bus(sn, tgid, pfx, raw):
@@ -1211,7 +1211,7 @@ def test_11_audit_fixes():
     rob = make_peer("Robina Hoodie", channel_bus=chan_bus, bnet_bus=bnet_bus, bnet_friends=[{"name": "Ez Bankin", "gameID": 101}])
     both["Ez"], both["Rob"] = ez, rob
     for p in (ez, rob):
-        p["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+        p["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
         p["fire_event"]("PLAYER_LOGIN")
     for p in (ez, rob):
         p["run_timers"](5.0)
@@ -1255,7 +1255,7 @@ def test_11_audit_fixes():
 
     # #3: CheckPrice rejects two disagreeing outliers (50000 vs 100 on 10000 item), accepts two agreeing (50000 vs 48000)
     sec = make_peer("Sec")
-    sec["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+    sec["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
     sec["fire_event"]("PLAYER_LOGIN")
     now_ts = sec["state"]["now"]
     sec["ns"].Bridge.localMeta["777"] = sec["lua"].table(ts=now_ts - 600, own=True, price=10000, qty=1)
@@ -1290,7 +1290,7 @@ def test_11_audit_fixes():
 
     # #8: MaybeAutoPush skips stale scan (> AUTO_SCAN_MAX_AGE)
     stale_p = make_peer("Stale")
-    stale_p["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+    stale_p["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
     stale_p["fire_event"]("PLAYER_LOGIN")
     stale_p["ns"].Transport.peers["Buddy"] = stale_p["lua"].table(name="Buddy", version="0.7.1", enc="8bit", items=10, shared=0, lastSeen=stale_p["state"]["now"])
     stale_p["ns"].Metrics(stale_p["ns"]).lastLocalScanAt = stale_p["state"]["now"] - (8 * 3600)
@@ -1298,14 +1298,14 @@ def test_11_audit_fixes():
     n_push, _ = stale_p["ns"].Transport.MaybeAutoPush(stale_p["ns"].Transport)
     assert n_push == 0, f"Audit #8 failed: stale scan pushed {n_push} items"
 
-    # #10: onNoticeUser PASSWORD_CHANGED mutes attacker and rotates AucShareLive1 -> AucShareLive2
+    # #10: onNoticeUser PASSWORD_CHANGED mutes attacker and rotates AucEzSync1 -> AucEzSync2
     rot_p = make_peer("Rotator")
-    rot_p["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+    rot_p["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
     rot_p["fire_event"]("PLAYER_LOGIN")
-    assert rot_p["ns"].Transport.channelName == "AucShareLive1"
-    rot_p["fire_event"]("CHAT_MSG_CHANNEL_NOTICE_USER", "PASSWORD_CHANGED", "Griefer", "", "AucShareLive1")
+    assert rot_p["ns"].Transport.channelName == "AucEzSync1"
+    rot_p["fire_event"]("CHAT_MSG_CHANNEL_NOTICE_USER", "PASSWORD_CHANGED", "Griefer", "", "AucEzSync1")
     assert rot_p["ns"].Transport.IsMuted(rot_p["ns"].Transport, "Griefer") is True
-    assert rot_p["ns"].Transport.channelName == "AucShareLive2"
+    assert rot_p["ns"].Transport.channelName == "AucEzSync2"
 
     # #11: OWN_GRACE_SECONDS protects fresh own scan from peer record within 4 minutes
     own_ts = rot_p["state"]["now"]

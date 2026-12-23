@@ -1,6 +1,6 @@
--- AuctionatorShare: core namespace, SavedVariables, event bus, feed, and Forever market key.
+-- AuctionatorEzSync: core namespace, SavedVariables, event bus, feed, and Forever market key.
 local ADDON_NAME, AS = ...
-_G.AuctionatorShare = AS
+_G.AuctionatorEzSync = AS
 
 AS.name = ADDON_NAME
 AS.version = "0.7.1"
@@ -82,7 +82,7 @@ end
 ---------------------------------------------------------------------------
 -- Printing, debug log, and live UI activity feed
 ---------------------------------------------------------------------------
-local CHAT_PREFIX = "|cff3cc9baAuctionatorShare|r: "
+local CHAT_PREFIX = "|cff3cc9baAuctionator EzSync|r: "
 
 function AS:Print(...)
     local parts = {}
@@ -308,15 +308,15 @@ end)
 ---------------------------------------------------------------------------
 AS:On("ADDON_LOADED", function(name)
     if name ~= ADDON_NAME then return end
-    AuctionatorShareDB = AuctionatorShareDB or {}
-    applyDefaults(AuctionatorShareDB, AS.defaults)
-    if not AuctionatorShareDB.migratedAuto then
-        if AuctionatorShareDB.settings and AuctionatorShareDB.settings.mode == "realm" then
-            AuctionatorShareDB.settings.mode = "auto"
+    AuctionatorEzSyncDB = AuctionatorEzSyncDB or {}
+    applyDefaults(AuctionatorEzSyncDB, AS.defaults)
+    if not AuctionatorEzSyncDB.migratedAuto then
+        if AuctionatorEzSyncDB.settings and AuctionatorEzSyncDB.settings.mode == "realm" then
+            AuctionatorEzSyncDB.settings.mode = "auto"
         end
-        AuctionatorShareDB.migratedAuto = true
+        AuctionatorEzSyncDB.migratedAuto = true
     end
-    AS.db = AuctionatorShareDB
+    AS.db = AuctionatorEzSyncDB
     AS:Fire("DB_READY")
 end)
 
@@ -332,14 +332,14 @@ end)
 ---------------------------------------------------------------------------
 -- Addon compartment & slash commands
 ---------------------------------------------------------------------------
-function AuctionatorShare_OnCompartmentClick()
+function AuctionatorEzSync_OnCompartmentClick()
     if AS.UI and AS.UI.Toggle then AS.UI:Toggle() end
 end
 
-SLASH_AUCTIONATORSHARE1 = "/ashare"
-SLASH_AUCTIONATORSHARE2 = "/aucshare"
+SLASH_AUCTIONATOREZSYNC1 = "/ezsync"
+SLASH_AUCTIONATOREZSYNC2 = "/aez"
 
-SlashCmdList.AUCTIONATORSHARE = function(msg)
+SlashCmdList.AUCTIONATOREZSYNC = function(msg)
     msg = (msg or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
     local cmd, arg = msg:match("^(%S+)%s*(.*)$")
     if not cmd or cmd == "" or cmd == "ui" or cmd == "show" then
@@ -381,7 +381,7 @@ SlashCmdList.AUCTIONATORSHARE = function(msg)
             end
             AS:Print(string.format("Window scale set to %d%%.", math.floor(num * 100 + 0.5)))
         else
-            AS:Print("Usage: /ashare scale <0.7 - 1.5>")
+            AS:Print("Usage: /ezsync scale <0.7 - 1.5>")
         end
         return
     end
@@ -410,7 +410,7 @@ SlashCmdList.AUCTIONATORSHARE = function(msg)
             AS:LogFeed("Share mode set to " .. arg, "info")
             AS:Fire("SETTINGS_CHANGED")
         else
-            AS:Print("Usage: /ashare share [auto|bnet|guild|off]")
+            AS:Print("Usage: /ezsync share [auto|bnet|guild|off]")
         end
     elseif cmd == "sync" then
         if AS.Transport and AS.Transport.RequestSync then
@@ -434,6 +434,6 @@ SlashCmdList.AUCTIONATORSHARE = function(msg)
         AS.db.settings.debug = not AS.db.settings.debug
         AS:Print("Debug " .. (AS.db.settings.debug and "on" or "off"))
     else
-        AS:Print("Commands: /ashare | map | live | kpi | scale <0.7-1.5> | resetui | status | share [auto|bnet|guild|off] | sync | push | export | debug")
+        AS:Print("Commands: /ezsync | map | live | kpi | scale <0.7-1.5> | resetui | status | share [auto|bnet|guild|off] | sync | push | export | debug")
     end
 end

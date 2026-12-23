@@ -1,15 +1,15 @@
 ## Interface: 16001
 ## AllowLoadGameType: standard, camelot
-## Title: AuctionatorShare
+## Title: Auctionator EzSync
 ## Notes: High-density P2P live auction price sharing for Auctionator on WoW: Forever, with a 3D Arcane Globe and ledger.
 ## Author: Mads
 ## Version: 0.7.1
 ## X-License: MIT
 # ## X-Curse-Project-ID: YOUR_PROJECT_ID
 ## Dependencies: Auctionator
-## SavedVariables: AuctionatorShareDB
+## SavedVariables: AuctionatorEzSyncDB
 ## IconTexture: Interface\Icons\INV_Misc_Coin_02
-## AddonCompartmentFunc: AuctionatorShare_OnCompartmentClick
+## AddonCompartmentFunc: AuctionatorEzSync_OnCompartmentClick
 ## Category: Auction House
 
 Core.lua

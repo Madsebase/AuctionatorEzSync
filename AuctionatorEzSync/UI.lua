@@ -1,4 +1,4 @@
--- AuctionatorShare: authentic WoW: Forever / Classic Azeroth UI.
+-- AuctionatorEzSync: authentic WoW: Forever / Classic Azeroth UI.
 -- Movable, resizable (bottom-right grip), scalable (0.70 - 1.50), with 3 tabs:
 --   1. Leyline Web (Arcane astrolabe trade mind-map)
 --   2. Live Feed (session cards, online peers, activity log)
@@ -205,7 +205,7 @@ end
 ---------------------------------------------------------------------------
 function UI:EnsureImportModal()
     if self.importFrame then return self.importFrame end
-    local f = CreateFrame("Frame", "AuctionatorShareImportFrame", UIParent, BACKDROP_TEMPLATE)
+    local f = CreateFrame("Frame", "AuctionatorEzSyncImportFrame", UIParent, BACKDROP_TEMPLATE)
     f:SetSize(480, 276)
     f:SetPoint("CENTER")
     f:SetFrameStrata("DIALOG")
@@ -228,12 +228,12 @@ function UI:EnsureImportModal()
     f:Hide()
 
     if UISpecialFrames then
-        UISpecialFrames[#UISpecialFrames + 1] = "AuctionatorShareImportFrame"
+        UISpecialFrames[#UISpecialFrames + 1] = "AuctionatorEzSyncImportFrame"
     end
 
     local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     title:SetPoint("TOPLEFT", 18, -16)
-    title:SetText("AuctionatorShare – Ledger Export / Import")
+    title:SetText("Auctionator EzSync – Ledger Export / Import")
 
     local close = makeBtn(f, "X", 24, 22, function() f:Hide() end)
     close:SetPoint("TOPRIGHT", -14, -14)
@@ -241,18 +241,18 @@ function UI:EnsureImportModal()
     local hint = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     hint:SetPoint("TOPLEFT", 18, -38)
     hint:SetTextColor(0.92, 0.84, 0.66, 0.95)
-    hint:SetText("Press Ctrl+C to copy a !AS1: snapshot string, or paste one below to import.")
+    hint:SetText("Press Ctrl+C to copy a !AEZ1: snapshot string, or paste one below to import.")
 
     local box = CreateFrame("Frame", nil, f, BACKDROP_TEMPLATE)
     box:SetPoint("TOPLEFT", 16, -58)
     box:SetPoint("BOTTOMRIGHT", -16, 48)
     leatherBox(box, 0.96, 0.60, 0.48, 0.26)
 
-    local sf = CreateFrame("ScrollFrame", "AuctionatorShareImportScroll", box, "UIPanelScrollFrameTemplate")
+    local sf = CreateFrame("ScrollFrame", "AuctionatorEzSyncImportScroll", box, "UIPanelScrollFrameTemplate")
     sf:SetPoint("TOPLEFT", 8, -8)
     sf:SetPoint("BOTTOMRIGHT", -26, 8)
 
-    local eb = CreateFrame("EditBox", "AuctionatorShareImportEdit", sf)
+    local eb = CreateFrame("EditBox", "AuctionatorEzSyncImportEdit", sf)
     eb:SetMultiLine(true)
     eb:SetAutoFocus(false)
     if eb.SetFontObject then eb:SetFontObject("ChatFontNormal") end
@@ -405,14 +405,14 @@ function UI:Create()
     if self.frame then return self.frame end
 
     local frameTmpl = "PortraitFrameTemplate"
-    local okF, f = pcall(CreateFrame, "Frame", "AuctionatorShareFrame", UIParent, frameTmpl)
+    local okF, f = pcall(CreateFrame, "Frame", "AuctionatorEzSyncFrame", UIParent, frameTmpl)
     if not okF or not f then
         frameTmpl = "BasicFrameTemplateWithInset"
-        okF, f = pcall(CreateFrame, "Frame", "AuctionatorShareFrame", UIParent, frameTmpl)
+        okF, f = pcall(CreateFrame, "Frame", "AuctionatorEzSyncFrame", UIParent, frameTmpl)
     end
     if not okF or not f then
         frameTmpl = BACKDROP_TEMPLATE or "nil"
-        f = CreateFrame("Frame", "AuctionatorShareFrame", UIParent, BACKDROP_TEMPLATE)
+        f = CreateFrame("Frame", "AuctionatorEzSyncFrame", UIParent, BACKDROP_TEMPLATE)
     end
     local savedSize = AS.db and AS.db.settings and AS.db.settings.uiSize
     local initW = (type(savedSize) == "table" and savedSize[1]) or DEFAULT_W
@@ -443,7 +443,7 @@ function UI:Create()
 
     -- Apply classic Azeroth portrait + title or standalone fallback chrome
     if frameTmpl == "PortraitFrameTemplate" then
-        if f.SetTitle then f:SetTitle("AuctionatorShare  v" .. AS.version) end
+        if f.SetTitle then f:SetTitle("Auctionator EzSync  v" .. AS.version) end
         if f.PortraitContainer and f.PortraitContainer.portrait and f.PortraitContainer.portrait.SetTexture then
             f.PortraitContainer.portrait:SetTexture(TEX_COIN_ICON)
         elseif f.SetPortraitTextureRaw then
@@ -453,13 +453,13 @@ function UI:Create()
         leatherBox(f, 0.96, 0.72, 0.58, 0.30)
         local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
         title:SetPoint("TOPLEFT", 16, -12)
-        title:SetText("AuctionatorShare  |cffcbb380v" .. AS.version .. "|r")
+        title:SetText("Auctionator EzSync  |cffcbb380v" .. AS.version .. "|r")
         local close = makeBtn(f, "X", 22, 20, function() f:Hide() end)
         close:SetPoint("TOPRIGHT", -10, -9)
     end
 
     if UISpecialFrames then
-        UISpecialFrames[#UISpecialFrames + 1] = "AuctionatorShareFrame"
+        UISpecialFrames[#UISpecialFrames + 1] = "AuctionatorEzSyncFrame"
     end
 
     -- Subtle warm aged-stone inner background

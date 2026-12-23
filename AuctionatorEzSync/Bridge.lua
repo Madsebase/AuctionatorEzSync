@@ -1,4 +1,4 @@
--- AuctionatorShare: integration bridge for Forever Auctionator's DatabaseMixin.
+-- AuctionatorEzSync: integration bridge for Forever Auctionator's DatabaseMixin.
 local _, AS = ...
 local Codec = AS.Codec
 

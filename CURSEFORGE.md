@@ -1,4 +1,4 @@
-# CurseForge Listing Pack - AuctionatorShare (Beta)
+# CurseForge Listing Pack - Auctionator EzSync (Beta)
 
 ## Recommended Project Settings
 
@@ -10,7 +10,7 @@
 - **License:** MIT (switchable to All Rights Reserved if you prefer - see note in chat)
 - **Logo (1:1):** `assets/curseforge-logo-400x400.png`
 - **Banner (optional image upload):** `assets/curseforge-banner.png`
-- **Upload File:** `dist/AuctionatorShare.zip`
+- **Upload File:** `dist/AuctionatorEzSync.zip`
 
 ## Short Summary (96 chars)
 
@@ -21,7 +21,7 @@ Share live Auctionator AH prices automatically with friends and allies on WoW: F
 ## CurseForge Description (copy-paste ready)
 
 ```markdown
-**AuctionatorShare is a beta addon for WoW: Forever that shares live Auctionator AH prices automatically between players.**
+**Auctionator EzSync is a beta addon for WoW: Forever that shares live Auctionator AH prices automatically between players.**
 
 When you or a friend scans the Auction House or checks an item, the prices are packed tightly and sent in the background. Everyone else gets those prices straight into their own Auctionator database without running full scans all day.
 
@@ -34,17 +34,17 @@ When you or a friend scans the Auction House or checks an item, the prices are p
 - **Built for WoW: Forever.** Supports random-enchant `gr:` gear keys and pauses automatically at the neutral Blackwater AH (Booty Bay, Gadgetzan, Everlook).
 - **Safe against trolls and disconnects.** Requires two agreeing allies before accepting extreme 4x price swings, mutes repeat bad senders for 24 hours, and paces messages strictly inside Blizzard's safe limits.
 
-### Simple UI (`/ashare`)
+### Simple UI (`/ezsync`)
 - **Mode buttons:** Pick **Auto** (recommended), **BNet**, **Guild**, or **Off**.
 - **Leyline Web:** A lightweight rotating 3D globe showing online allies and live price transfers.
 - **Live Feed & Ledger:** See who is online, what was just received, and your scan totals.
 
 ### Beta note
-This addon is in **beta**. If you hit a disconnect, a weird price, or a sync issue, please report it on GitHub with the output of `/ashare status`.
+This addon is in **beta**. If you hit a disconnect, a weird price, or a sync issue, please report it on GitHub with the output of `/ezsync status`.
 
 ### Quick commands
-- `/ashare` - Open or close the window
-- `/ashare sync` - Request missing prices from allies
-- `/ashare push` - Share today's local scan
-- `/ashare share auto|bnet|guild|off` - Change transport mode
+- `/ezsync` - Open or close the window
+- `/ezsync sync` - Request missing prices from allies
+- `/ezsync push` - Share today's local scan
+- `/ezsync share auto|bnet|guild|off` - Change transport mode
 ```

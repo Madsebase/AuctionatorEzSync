@@ -1,4 +1,4 @@
-name: Release AuctionatorShare
+name: Release AuctionatorEzSync
 
 on:
   push:

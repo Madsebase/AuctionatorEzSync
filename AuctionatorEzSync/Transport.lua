@@ -1,11 +1,11 @@
--- AuctionatorShare: clean-room P2P transport, silent channel hiding, presence, and safety guards.
+-- AuctionatorEzSync: clean-room P2P transport, silent channel hiding, presence, and safety guards.
 local _, AS = ...
 local Codec = AS.Codec
 
 local Transport = {
-    PREFIX = "AucShare",
-    CHANNELS = { "AucShareLive1", "AucShareLive2" },
-    PASSWORD = "aucshare",
+    PREFIX = "AucEzSync",
+    CHANNELS = { "AucEzSync1", "AucEzSync2" },
+    PASSWORD = "aucezs",
     CHANNEL_BPS = 780,       -- ChatThrottleLib-grade sustained bytes/sec (CTL uses 800)
     CHANNEL_BURST_BYTES = 3600, -- CTL uses 4000 bytes (~12 full 254B packets)
     MSG_OVERHEAD = 40,       -- CTL per-message protocol overhead

@@ -1,4 +1,4 @@
--- AuctionatorShare: lightweight pseudo-3D rotating Arcane Globe (armillary sphere).
+-- AuctionatorEzSync: lightweight pseudo-3D rotating Arcane Globe (armillary sphere).
 -- Fibonacci-sphere peer layout for up to 32 simultaneous connections, throttled to ~20 Hz so it never lags.
 local _, AS = ...
 
@@ -724,7 +724,7 @@ function MapUI:Create(parent)
     holder:SetPoint("BOTTOMRIGHT", -12, 8)
     self.frame = holder
 
-    local canvas = CreateFrame("Frame", "AuctionatorShareLeylineCanvas", holder, BACKDROP_TEMPLATE)
+    local canvas = CreateFrame("Frame", "AuctionatorEzSyncLeylineCanvas", holder, BACKDROP_TEMPLATE)
     canvas:SetPoint("TOPLEFT", 0, 0)
     canvas:SetPoint("BOTTOMRIGHT", 0, 28)
     canvas:EnableMouse(true)
