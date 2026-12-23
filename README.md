@@ -6,6 +6,12 @@ Auctionator EzSync shares live Auctionator Auction House prices between players 
 
 This is an **active beta** built for testing with friends and guildmates. It requires **[Auctionator](https://www.curseforge.com/wow/addons/auctionator)**.
 
+![How Auctionator EzSync Works](assets/cf-how-it-works.png)
+
+![Why Install Auctionator EzSync](assets/cf-why-download.png)
+
+![3D Arcane Globe](assets/cf-globe-showcase.png)
+
 ## How it works
 
 You do not need an external app, a server, or manual import strings to keep prices fresh.

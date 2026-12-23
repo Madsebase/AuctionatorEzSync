@@ -2,15 +2,15 @@
 
 ## Recommended Project Settings
 
+- **Project ID:** `1898249`
 - **Game:** World of Warcraft
-- **Flavor / Version:** Forever (`1.60.x`, `Interface: 16001`)
+- **Flavor / Version:** Forever (`1.60.1`, `1.60.2`)
 - **Release Channel:** Beta (`v0.7.1-beta`)
 - **Primary Category:** Auction & Economy
-- **Required Dependency:** Auctionator
-- **License:** MIT (switchable to All Rights Reserved if you prefer - see note in chat)
+- **Required Dependency:** Auctionator (`6124`)
+- **License:** MIT
 - **Logo (1:1):** `assets/curseforge-logo-400x400.png`
-- **Banner (optional image upload):** `assets/curseforge-banner.png`
-- **Upload File:** `dist/AuctionatorEzSync.zip`
+- **Media Gallery Images:** `curseforge-banner.png`, `cf-how-it-works.png`, `cf-why-download.png`, `cf-globe-showcase.png`
 
 ## Short Summary (96 chars)
 
@@ -18,33 +18,35 @@
 Share live Auctionator AH prices automatically with friends and allies on WoW: Forever (Beta).
 ```
 
-## CurseForge Description (copy-paste ready)
+## CurseForge Description (copy-paste ready, Markdown)
 
 ```markdown
-**Auctionator EzSync is a beta addon for WoW: Forever that shares live Auctionator AH prices automatically between players.**
+![Auctionator EzSync](https://raw.githubusercontent.com/Madsebase/AuctionatorEzSync/main/assets/curseforge-banner.png)
 
-When you or a friend scans the Auction House or checks an item, the prices are packed tightly and sent in the background. Everyone else gets those prices straight into their own Auctionator database without running full scans all day.
+## Fresh Auction House prices, shared live between online players
 
-**Requires:** Auctionator (installed and enabled).
+Stop running full AH scans all day just to keep tooltips current. **Auctionator EzSync** syncs Auctionator prices **live between online players** on **WoW: Forever**. One person scans, everyone gets the updated prices straight into their own Auctionator database in the background.
 
-### Why use it?
-- **Set it and forget it.** Runs automatically on login. No external desktop app, no account, and no server needed.
-- **Fast transfers.** Uses Battle.net first (about 1,400-1,600 items per message), then falls back to a hidden realm channel (about 100-120 items per message) or guild chat if needed.
-- **Only sends changes.** Follow-up scans only broadcast items whose prices actually moved by more than 2%.
-- **Built for WoW: Forever.** Supports random-enchant `gr:` gear keys and pauses automatically at the neutral Blackwater AH (Booty Bay, Gadgetzan, Everlook).
-- **Safe against trolls and disconnects.** Requires two agreeing allies before accepting extreme 4x price swings, mutes repeat bad senders for 24 hours, and paces messages strictly inside Blizzard's safe limits.
+**Requires:** [Auctionator](https://www.curseforge.com/wow/addons/auctionator) | **Status:** Beta (`v0.7.1`)
 
-### Simple UI (`/ezsync`)
-- **Mode buttons:** Pick **Auto** (recommended), **BNet**, **Guild**, or **Off**.
-- **Leyline Web:** A lightweight rotating 3D globe showing online allies and live price transfers.
-- **Live Feed & Ledger:** See who is online, what was just received, and your scan totals.
+![How Auctionator EzSync Works](https://raw.githubusercontent.com/Madsebase/AuctionatorEzSync/main/assets/cf-how-it-works.png)
 
-### Beta note
-This addon is in **beta**. If you hit a disconnect, a weird price, or a sync issue, please report it on GitHub with the output of `/ezsync status`.
+![Why Install Auctionator EzSync](https://raw.githubusercontent.com/Madsebase/AuctionatorEzSync/main/assets/cf-why-download.png)
 
-### Quick commands
-- `/ezsync` - Open or close the window
-- `/ezsync sync` - Request missing prices from allies
+![3D Arcane Globe](https://raw.githubusercontent.com/Madsebase/AuctionatorEzSync/main/assets/cf-globe-showcase.png)
+
+## Quick start
+1. Install **Auctionator** and **Auctionator EzSync**.
+2. Log in. Sync starts automatically using **Auto** mode (Battle.net first, then a hidden realm channel, then guild chat).
+3. Type `/ezsync` to open the **3D Arcane Globe**, **Live Feed**, and **Ledger & KPIs** - or pick **Auto / BNet / Guild / Off**.
+
+## Commands
+- `/ezsync` (or `/aez`) - Open or close the window
+- `/ezsync sync` - Pull missing prices from online allies
 - `/ezsync push` - Share today's local scan
-- `/ezsync share auto|bnet|guild|off` - Change transport mode
+- `/ezsync share auto|bnet|guild|off` - Switch mode
+- `/ezsync status` - Print active channel, encoding, and counters
+
+## Beta testing
+No external app, account, or server needed - everything runs inside Blizzard's standard addon APIs. If you hit a disconnect, a weird price, or a sync issue, report it on [GitHub Issues](https://github.com/Madsebase/AuctionatorEzSync/issues) with your `/ezsync status` output.
 ```
