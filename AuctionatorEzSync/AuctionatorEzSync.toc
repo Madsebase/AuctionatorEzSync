@@ -5,7 +5,7 @@
 ## Author: Mads
 ## Version: 0.7.1
 ## X-License: MIT
-# ## X-Curse-Project-ID: YOUR_PROJECT_ID
+## X-Curse-Project-ID: 1898249
 ## Dependencies: Auctionator
 ## SavedVariables: AuctionatorEzSyncDB
 ## IconTexture: Interface\Icons\INV_Misc_Coin_02
