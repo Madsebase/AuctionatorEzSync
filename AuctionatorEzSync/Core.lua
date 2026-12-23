@@ -3,7 +3,7 @@ local ADDON_NAME, AS = ...
 _G.AuctionatorEzSync = AS
 
 AS.name = ADDON_NAME
-AS.version = "0.7.2"
+AS.version = "0.7.3"
 
 local _, _, _, tocVersion = GetBuildInfo()
 AS.toc = tocVersion or 0

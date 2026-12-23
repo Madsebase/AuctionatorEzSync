@@ -133,6 +133,8 @@ def make_peer(
         w.SetFontObject = noop
         w.SetTextColor = noop
         w.SetJustifyH = noop
+        w.SetWordWrap = noop
+        w.SetClipsChildren = noop
         w.SetColorTexture = noop
         w.SetMultiLine = noop
         w.SetAutoFocus = noop
@@ -758,6 +760,27 @@ def test_5_ui_smoke():
     ns.UI.SelectTab(ns.UI, "kpi")
     ns.UI.Refresh(ns.UI)
     ns.UI.SelectTab(ns.UI, "live")
+
+    # Responsive Dispatch Log & Online Allies scaling across min/max window heights
+    for i in range(40):
+        ns.LogFeed(ns, f"entry {i}", "info")
+    for i in range(25):
+        ns.Transport.peers[f"Ally{i}"] = peer["lua"].table(
+            name=f"Ally{i}", version="0.7.3", enc="8bit", items=100, shared=1, lastSeen=peer["state"]["now"], via="channel"
+        )
+    ns.UI.frame.SetSize(ns.UI.frame, 520, 440)
+    assert ns.UI.visibleFeedRows == 13, f"min visibleFeedRows={ns.UI.visibleFeedRows}"
+    assert ns.UI.feedRows[13].IsShown(ns.UI.feedRows[13]) is True
+    assert ns.UI.feedRows[14].IsShown(ns.UI.feedRows[14]) is False
+    assert ns.UI.visiblePeerRows == 10, f"min visiblePeerRows={ns.UI.visiblePeerRows}"
+    assert ns.UI.peerRows[11].IsShown(ns.UI.peerRows[11]) is False
+
+    ns.UI.frame.SetSize(ns.UI.frame, 1080, 840)
+    assert ns.UI.visibleFeedRows == 38, f"max visibleFeedRows={ns.UI.visibleFeedRows}"
+    assert ns.UI.feedRows[38].IsShown(ns.UI.feedRows[38]) is True
+    assert ns.UI.feedRows[39].IsShown(ns.UI.feedRows[39]) is False
+    assert ns.UI.visiblePeerRows == 29, f"max visiblePeerRows={ns.UI.visiblePeerRows}"
+
     ns.UI.SelectTab(ns.UI, "map")
     ns.UI.ShowExport(ns.UI)
     assert ns.UI.importFrame.IsShown(ns.UI.importFrame) is True

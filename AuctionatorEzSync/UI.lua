@@ -18,9 +18,9 @@ AS.UI = UI
 local DEFAULT_W, DEFAULT_H = 620, 500
 local MIN_W, MIN_H = 520, 440
 local MAX_W, MAX_H = 1080, 840
-local MAX_PEER_ROWS = 16
-local MAX_FEED_ROWS = 22
-local MAX_PRICE_ROWS = 18
+local MAX_PEER_ROWS = 32
+local MAX_FEED_ROWS = 40
+local MAX_PRICE_ROWS = 32
 
 local BACKDROP_TEMPLATE = BackdropTemplateMixin and "BackdropTemplate" or nil
 
@@ -390,15 +390,19 @@ function UI:Reflow()
         f._recvCard:SetPoint("TOPLEFT", f._scanCard, "TOPRIGHT", 8, 0)
     end
 
+    local livePaneH = math.max(80, h - 194)
+    self.visibleFeedRows = math.max(3, math.min(MAX_FEED_ROWS, math.floor((livePaneH - 36) / 16)))
+    self.visiblePeerRows = math.max(3, math.min(MAX_PEER_ROWS, math.floor((livePaneH - 36) / 21)))
+
     if f._pricePane then
-        local availH = math.max(100, h - 295)
-        local visibleRows = math.max(4, math.min(MAX_PRICE_ROWS, math.floor((availH - 42) / 19)))
-        self.visiblePriceRows = visibleRows
+        local pricePaneH = math.max(100, h - 268)
+        self.visiblePriceRows = math.max(4, math.min(MAX_PRICE_ROWS, math.floor((pricePaneH - 49) / 19)))
     end
 
     if AS.MapUI and AS.MapUI.Layout then
         AS.MapUI:Layout()
     end
+    if f:IsShown() then self:Refresh() end
 end
 
 function UI:Create()
@@ -601,6 +605,7 @@ function UI:Create()
     peersPane:SetPoint("TOPLEFT", 14, -64)
     peersPane:SetPoint("BOTTOMLEFT", 14, 12)
     peersPane:SetWidth(210)
+    if peersPane.SetClipsChildren then peersPane:SetClipsChildren(true) end
     leatherBox(peersPane, 0.90, 0.62, 0.49, 0.26)
     f._peersPane = peersPane
 
@@ -619,13 +624,17 @@ function UI:Create()
         dot:SetPoint("LEFT", 2, 0)
         dot:SetColorTexture(0.32, 0.88, 0.48, 1)
 
-        local nameTxt = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        nameTxt:SetPoint("LEFT", dot, "RIGHT", 6, 0)
-        nameTxt:SetTextColor(1.0, 0.94, 0.78, 1)
-
         local metaTxt = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
         metaTxt:SetPoint("RIGHT", -2, 0)
+        if metaTxt.SetJustifyH then metaTxt:SetJustifyH("RIGHT") end
         metaTxt:SetTextColor(0.76, 0.70, 0.56, 1)
+
+        local nameTxt = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        nameTxt:SetPoint("LEFT", dot, "RIGHT", 6, 0)
+        nameTxt:SetPoint("RIGHT", metaTxt, "LEFT", -6, 0)
+        if nameTxt.SetJustifyH then nameTxt:SetJustifyH("LEFT") end
+        if nameTxt.SetWordWrap then nameTxt:SetWordWrap(false) end
+        nameTxt:SetTextColor(1.0, 0.94, 0.78, 1)
 
         row._dot, row._name, row._meta = dot, nameTxt, metaTxt
         row:Hide()
@@ -635,7 +644,9 @@ function UI:Create()
     local feedPane = CreateFrame("Frame", nil, pageLive, BACKDROP_TEMPLATE)
     feedPane:SetPoint("TOPLEFT", peersPane, "TOPRIGHT", 8, 0)
     feedPane:SetPoint("BOTTOMRIGHT", -14, 12)
+    if feedPane.SetClipsChildren then feedPane:SetClipsChildren(true) end
     leatherBox(feedPane, 0.90, 0.62, 0.49, 0.26)
+    f._feedPane = feedPane
 
     local feedHdr = feedPane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     feedHdr:SetPoint("TOPLEFT", 10, -9)
@@ -646,6 +657,8 @@ function UI:Create()
         line:SetPoint("TOPLEFT", 10, -26 - (i - 1) * 16)
         line:SetPoint("TOPRIGHT", -10, -26 - (i - 1) * 16)
         line:SetHeight(15)
+        if line.SetJustifyH then line:SetJustifyH("LEFT") end
+        if line.SetWordWrap then line:SetWordWrap(false) end
         line:Hide()
         self.feedRows[i] = line
     end
@@ -698,6 +711,7 @@ function UI:Create()
     local pricePane = CreateFrame("Frame", nil, pageKpi, BACKDROP_TEMPLATE)
     pricePane:SetPoint("TOPLEFT", 14, -138)
     pricePane:SetPoint("BOTTOMRIGHT", -14, 12)
+    if pricePane.SetClipsChildren then pricePane:SetClipsChildren(true) end
     leatherBox(pricePane, 0.90, 0.62, 0.49, 0.26)
     f._pricePane = pricePane
 
@@ -733,11 +747,14 @@ function UI:Create()
         row:SetHeight(18)
         row:EnableMouse(true)
 
-        local rItem = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        rItem:SetPoint("LEFT", 2, 0)
-        rItem:SetTextColor(1.0, 0.94, 0.80, 1)
         local rPrice = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
         rPrice:SetPoint("RIGHT", -188, 0)
+        local rItem = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        rItem:SetPoint("LEFT", 2, 0)
+        rItem:SetPoint("RIGHT", rPrice, "LEFT", -8, 0)
+        if rItem.SetJustifyH then rItem:SetJustifyH("LEFT") end
+        if rItem.SetWordWrap then rItem:SetWordWrap(false) end
+        rItem:SetTextColor(1.0, 0.94, 0.80, 1)
         local rQty = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
         rQty:SetPoint("RIGHT", -130, 0)
         rQty:SetTextColor(0.84, 0.78, 0.66, 1)
@@ -910,9 +927,10 @@ function UI:Refresh()
         row1._meta:SetText(fmtCount(myCount) .. " items")
         row1:Show()
     end
+    local maxPeerRows = self.visiblePeerRows or 12
     for i = 2, MAX_PEER_ROWS do
         local row = self.peerRows[i]
-        local p = peers[i - 1]
+        local p = (i <= maxPeerRows) and peers[i - 1] or nil
         if p then
             if p.via == "bnet" then
                 row._dot:SetColorTexture(0.68, 0.48, 1.0, 1)
@@ -929,9 +947,10 @@ function UI:Refresh()
     end
 
     -- Dispatch log
+    local maxFeedRows = self.visibleFeedRows or 16
     for i = 1, MAX_FEED_ROWS do
         local line = self.feedRows[i]
-        local e = AS.feed[i]
+        local e = (i <= maxFeedRows) and AS.feed[i] or nil
         if e then
             local c = FEED_COLORS[e.kind] or FEED_COLORS.info
             line:SetTextColor(c[1], c[2], c[3], 1)
