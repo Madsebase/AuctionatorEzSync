@@ -1,0 +1,1028 @@
+-- AuctionatorShare: authentic WoW: Forever / Classic Azeroth UI.
+-- Movable, resizable (bottom-right grip), scalable (0.70 - 1.50), with 3 tabs:
+--   1. Leyline Web (Arcane astrolabe trade mind-map)
+--   2. Live Feed (session cards, online peers, activity log)
+--   3. Ledger & KPIs (lifetime stats, latest scan/received, recent prices w/ coin icons)
+local _, AS = ...
+
+local UI = {
+    frame = nil,
+    importFrame = nil,
+    activeTab = "map",
+    peerRows = {},
+    feedRows = {},
+    priceRows = {},
+}
+AS.UI = UI
+
+local DEFAULT_W, DEFAULT_H = 620, 500
+local MIN_W, MIN_H = 520, 440
+local MAX_W, MAX_H = 1080, 840
+local MAX_PEER_ROWS = 16
+local MAX_FEED_ROWS = 22
+local MAX_PRICE_ROWS = 18
+
+local BACKDROP_TEMPLATE = BackdropTemplateMixin and "BackdropTemplate" or nil
+
+local TEX_ROCK = "Interface\\FrameGeneral\\UI-Background-Rock"
+local TEX_TOOLTIP_BORDER = "Interface\\Tooltips\\UI-Tooltip-Border"
+local TEX_DIALOG_BG = "Interface\\DialogFrame\\UI-DialogBox-Background"
+local TEX_DIALOG_BORDER = "Interface\\DialogFrame\\UI-DialogBox-Border"
+local TEX_COIN_ICON = "Interface\\Icons\\INV_Misc_Coin_02"
+local TEX_GRAB_UP = "Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up"
+local TEX_GRAB_HI = "Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Highlight"
+local TEX_GRAB_DN = "Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Down"
+local GOLD_ICON = "|TInterface\\MoneyFrame\\UI-GoldIcon:12:12:2:0|t"
+local SILVER_ICON = "|TInterface\\MoneyFrame\\UI-SilverIcon:12:12:2:0|t"
+local COPPER_ICON = "|TInterface\\MoneyFrame\\UI-CopperIcon:12:12:2:0|t"
+
+local function leatherBox(f, alpha, borderR, borderG, borderB)
+    if f.SetBackdrop then
+        f:SetBackdrop({
+            bgFile = TEX_ROCK,
+            edgeFile = TEX_TOOLTIP_BORDER,
+            tile = true,
+            tileSize = 256,
+            edgeSize = 12,
+            insets = { left = 3, right = 3, top = 3, bottom = 3 },
+        })
+        f:SetBackdropColor(0.24, 0.19, 0.14, alpha or 0.92)
+        f:SetBackdropBorderColor(borderR or 0.68, borderG or 0.54, borderB or 0.30, 0.95)
+    end
+end
+
+local function makeBtn(parent, text, w, h, onClick)
+    local ok, btn = pcall(CreateFrame, "Button", nil, parent, "UIPanelButtonTemplate")
+    local usedNative = ok and btn ~= nil
+    if not usedNative then
+        btn = CreateFrame("Button", nil, parent, BACKDROP_TEMPLATE)
+    end
+    btn:SetSize(w, h)
+    if not usedNative and btn.SetBackdrop then
+        leatherBox(btn, 0.95, 0.68, 0.54, 0.30)
+        local fs = btn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        fs:SetPoint("CENTER", 0, 0)
+        fs:SetText(text)
+        btn._fs = fs
+    elseif btn.SetText then
+        btn:SetText(text)
+    end
+    if onClick then btn:SetScript("OnClick", onClick) end
+    return btn
+end
+
+local function setBtnText(btn, text)
+    if btn._fs then
+        btn._fs:SetText(text)
+    elseif btn.SetText then
+        btn:SetText(text)
+    end
+end
+
+local function setBtnActive(btn, active)
+    if active then
+        if btn.SetBackdropBorderColor then btn:SetBackdropBorderColor(1.0, 0.84, 0.25, 1) end
+        if btn.LockHighlight then pcall(btn.LockHighlight, btn) end
+        local fs = btn._fs or (btn.GetFontString and btn:GetFontString())
+        if fs and fs.SetTextColor then fs:SetTextColor(1.0, 0.86, 0.20, 1) end
+    else
+        if btn.SetBackdropBorderColor then btn:SetBackdropBorderColor(0.68, 0.54, 0.30, 0.95) end
+        if btn.UnlockHighlight then pcall(btn.UnlockHighlight, btn) end
+        local fs = btn._fs or (btn.GetFontString and btn:GetFontString())
+        if fs and fs.SetTextColor then fs:SetTextColor(0.95, 0.90, 0.78, 1) end
+    end
+end
+
+local function relAge(ts)
+    local d = math.max(0, time() - (ts or 0))
+    if d < 5 then return "now" end
+    if d < 60 then return d .. "s" end
+    if d < 3600 then return math.floor(d / 60) .. "m" end
+    return math.floor(d / 3600) .. "h"
+end
+
+local function fmtCount(n)
+    n = math.floor(n or 0)
+    if n >= 1000 then
+        return (string.format("%.1fk", n / 1000):gsub("%.0k", "k"))
+    end
+    return tostring(n)
+end
+
+local function fmtMoney(copper)
+    if type(copper) ~= "number" or copper <= 0 then return "|cff887c65--|r" end
+    copper = math.floor(copper + 0.5)
+    local g = math.floor(copper / 10000)
+    local s = math.floor((copper % 10000) / 100)
+    local c = copper % 100
+    local parts = {}
+    if g > 0 then parts[#parts + 1] = g .. GOLD_ICON end
+    if s > 0 or (g > 0 and c > 0 and g < 100) then parts[#parts + 1] = s .. SILVER_ICON end
+    if (c > 0 and g < 100) or #parts == 0 then parts[#parts + 1] = c .. COPPER_ICON end
+    return table.concat(parts, " ")
+end
+
+local function resolveItemLabel(entry)
+    local id = entry.id
+    local name = nil
+    if C_Item and C_Item.GetItemNameByID then
+        local ok, n = pcall(C_Item.GetItemNameByID, id)
+        if ok and type(n) == "string" and n ~= "" then name = n end
+    end
+    if not name and C_Item and C_Item.RequestLoadItemDataByID then
+        pcall(C_Item.RequestLoadItemDataByID, id)
+    end
+    local label = name or ("Item #" .. tostring(id))
+    if entry.keyKind == 1 then
+        label = label .. " |cff88aaff[gr:" .. tostring(entry.keyExtra or 0) .. "]|r"
+    elseif entry.keyKind == 2 then
+        label = label .. " |cff88aaff[g:" .. tostring(entry.keyExtra or 0) .. "]|r"
+    end
+    return label
+end
+
+---------------------------------------------------------------------------
+-- Scale & layout persistence
+---------------------------------------------------------------------------
+function UI:SetWindowScale(scale)
+    scale = math.max(0.70, math.min(1.50, math.floor((tonumber(scale) or 1.0) * 100 + 0.5) / 100))
+    if AS.db and AS.db.settings then
+        AS.db.settings.uiScale = scale
+    end
+    if self.frame then
+        if self.frame.SetScale then self.frame:SetScale(scale) end
+        if self.frame._scaleLbl then
+            self.frame._scaleLbl:SetText(math.floor(scale * 100 + 0.5) .. "%")
+        end
+    end
+end
+
+function UI:ResetLayout()
+    if AS.db and AS.db.settings then
+        AS.db.settings.uiPos = nil
+        AS.db.settings.uiSize = nil
+        AS.db.settings.uiScale = 1.0
+    end
+    local f = self.frame
+    if f then
+        f:SetSize(DEFAULT_W, DEFAULT_H)
+        f:ClearAllPoints()
+        f:SetPoint("CENTER")
+        self:SetWindowScale(1.0)
+        self:Reflow()
+    end
+end
+
+function UI:SelectTab(tabKey)
+    if tabKey ~= "map" and tabKey ~= "live" and tabKey ~= "kpi" then tabKey = "map" end
+    self.activeTab = tabKey
+    local f = self.frame
+    if not f then return end
+    f._pageMap:SetShown(tabKey == "map")
+    f._pageLive:SetShown(tabKey == "live")
+    f._pageKpi:SetShown(tabKey == "kpi")
+    if f._tabBtns then
+        for k, btn in pairs(f._tabBtns) do
+            local active = (k == tabKey)
+            setBtnActive(btn, active)
+            if active then
+                if btn.SetBackdropColor then btn:SetBackdropColor(0.32, 0.25, 0.17, 1) end
+                if btn.SetHeight then btn:SetHeight(28) end
+            else
+                if btn.SetBackdropColor then btn:SetBackdropColor(0.18, 0.14, 0.10, 0.92) end
+                if btn.SetHeight then btn:SetHeight(24) end
+            end
+        end
+    end
+    if tabKey == "map" and AS.MapUI and AS.MapUI.Layout then
+        AS.MapUI:Layout()
+    end
+    self:Refresh()
+end
+
+---------------------------------------------------------------------------
+-- Classic Azerothian Export / Import dialog
+---------------------------------------------------------------------------
+function UI:EnsureImportModal()
+    if self.importFrame then return self.importFrame end
+    local f = CreateFrame("Frame", "AuctionatorShareImportFrame", UIParent, BACKDROP_TEMPLATE)
+    f:SetSize(480, 276)
+    f:SetPoint("CENTER")
+    f:SetFrameStrata("DIALOG")
+    f:SetMovable(true)
+    f:EnableMouse(true)
+    f:SetClampedToScreen(true)
+    f:RegisterForDrag("LeftButton")
+    f:SetScript("OnDragStart", f.StartMoving)
+    f:SetScript("OnDragStop", f.StopMovingOrSizing)
+    if f.SetBackdrop then
+        f:SetBackdrop({
+            bgFile = TEX_DIALOG_BG,
+            edgeFile = TEX_DIALOG_BORDER,
+            tile = true,
+            tileSize = 32,
+            edgeSize = 24,
+            insets = { left = 6, right = 6, top = 6, bottom = 6 },
+        })
+    end
+    f:Hide()
+
+    if UISpecialFrames then
+        UISpecialFrames[#UISpecialFrames + 1] = "AuctionatorShareImportFrame"
+    end
+
+    local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    title:SetPoint("TOPLEFT", 18, -16)
+    title:SetText("AuctionatorShare – Ledger Export / Import")
+
+    local close = makeBtn(f, "X", 24, 22, function() f:Hide() end)
+    close:SetPoint("TOPRIGHT", -14, -14)
+
+    local hint = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    hint:SetPoint("TOPLEFT", 18, -38)
+    hint:SetTextColor(0.92, 0.84, 0.66, 0.95)
+    hint:SetText("Press Ctrl+C to copy a !AS1: snapshot string, or paste one below to import.")
+
+    local box = CreateFrame("Frame", nil, f, BACKDROP_TEMPLATE)
+    box:SetPoint("TOPLEFT", 16, -58)
+    box:SetPoint("BOTTOMRIGHT", -16, 48)
+    leatherBox(box, 0.96, 0.60, 0.48, 0.26)
+
+    local sf = CreateFrame("ScrollFrame", "AuctionatorShareImportScroll", box, "UIPanelScrollFrameTemplate")
+    sf:SetPoint("TOPLEFT", 8, -8)
+    sf:SetPoint("BOTTOMRIGHT", -26, 8)
+
+    local eb = CreateFrame("EditBox", "AuctionatorShareImportEdit", sf)
+    eb:SetMultiLine(true)
+    eb:SetAutoFocus(false)
+    if eb.SetFontObject then eb:SetFontObject("ChatFontNormal") end
+    eb:SetWidth(408)
+    eb:SetScript("OnEscapePressed", function() f:Hide() end)
+    sf:SetScrollChild(eb)
+    f._edit = eb
+
+    local status = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    status:SetPoint("BOTTOMLEFT", 18, 20)
+    status:SetTextColor(0.45, 0.92, 0.56, 1)
+    f._status = status
+
+    local genBtn = makeBtn(f, "Generate", 92, 24, function()
+        if not (AS.Bridge and AS.Codec) then return end
+        local recs = AS.Bridge:CollectSnapshot(0, nil, { includeAll = true })
+        local code = AS.Codec.ExportSnapshot(recs)
+        eb:SetText(code)
+        eb:HighlightText()
+        eb:SetFocus()
+        status:SetTextColor(0.45, 0.92, 0.56, 1)
+        status:SetText(string.format("Exported %d items (%d chars).", #recs, #code))
+    end)
+    genBtn:SetPoint("BOTTOMRIGHT", -160, 14)
+
+    local impBtn = makeBtn(f, "Import Prices", 136, 24, function()
+        if not (AS.Bridge and AS.Codec) then return end
+        local recs, err = AS.Codec.ImportSnapshot(eb:GetText() or "")
+        if not recs then
+            status:SetTextColor(1.0, 0.38, 0.30, 1)
+            status:SetText("Error: " .. tostring(err))
+            return
+        end
+        local applied = AS.Bridge:ApplyPeerRecords("Import", recs)
+        status:SetTextColor(0.45, 0.92, 0.56, 1)
+        status:SetText(string.format("Imported %d / %d items.", applied, #recs))
+        AS:LogFeed(string.format("Imported %d items from snapshot.", applied), "rx")
+    end)
+    impBtn:SetPoint("BOTTOMRIGHT", -16, 14)
+
+    self.importFrame = f
+    return f
+end
+
+function UI:ShowExport()
+    local f = self:EnsureImportModal()
+    if not f then return end
+    f:Show()
+    if AS.Bridge and AS.Codec then
+        local recs = AS.Bridge:CollectSnapshot(0, nil, { includeAll = true })
+        local code = AS.Codec.ExportSnapshot(recs)
+        f._edit:SetText(code)
+        f._edit:HighlightText()
+        f._edit:SetFocus()
+        f._status:SetTextColor(0.45, 0.92, 0.56, 1)
+        f._status:SetText(string.format("Exported %d items (%d chars).", #recs, #code))
+    end
+end
+
+---------------------------------------------------------------------------
+-- Helper cards & bottom tabs
+---------------------------------------------------------------------------
+local function makeCard(parent, titleText)
+    local card = CreateFrame("Frame", nil, parent, BACKDROP_TEMPLATE)
+    card:SetHeight(56)
+    leatherBox(card, 0.90, 0.64, 0.51, 0.28)
+
+    local title = card:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    title:SetPoint("TOPLEFT", 9, -7)
+    title:SetTextColor(0.92, 0.78, 0.42, 1)
+    title:SetText(titleText)
+
+    local value = card:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    value:SetPoint("TOPLEFT", 9, -21)
+    value:SetTextColor(1.0, 0.96, 0.86, 1)
+    value:SetText("0")
+
+    local sub = card:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    sub:SetPoint("BOTTOMLEFT", 9, 6)
+    sub:SetTextColor(0.80, 0.73, 0.58, 0.95)
+    sub:SetText("")
+
+    card._value = value
+    card._sub = sub
+    return card
+end
+
+local function makeBottomTab(parent, label, onClick)
+    local tab = CreateFrame("Button", nil, parent, BACKDROP_TEMPLATE)
+    tab:SetSize(116, 26)
+    leatherBox(tab, 0.92, 0.68, 0.54, 0.30)
+    local fs = tab:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    fs:SetPoint("CENTER", 0, 0)
+    fs:SetText(label)
+    tab._fs = fs
+    tab:SetScript("OnClick", onClick)
+    return tab
+end
+
+---------------------------------------------------------------------------
+-- Main window construction & responsive reflow
+---------------------------------------------------------------------------
+function UI:Reflow()
+    local f = self.frame
+    if not f then return end
+    local w = f.GetWidth and f:GetWidth() or DEFAULT_W
+    local h = f.GetHeight and f:GetHeight() or DEFAULT_H
+    if w < 100 or h < 100 then w, h = DEFAULT_W, DEFAULT_H end
+
+    local innerW = w - 28
+    local gap = 6
+    local cw = math.max(96, math.floor((innerW - gap * 3) / 4))
+
+    local function placeRow(cards)
+        for i, c in ipairs(cards) do
+            c:ClearAllPoints()
+            c:SetSize(cw, 56)
+            c:SetPoint("TOPLEFT", 14 + (i - 1) * (cw + gap), -2)
+        end
+    end
+
+    if f._liveCards then placeRow(f._liveCards) end
+    if f._kpiCards then placeRow(f._kpiCards) end
+
+    if f._peersPane then
+        local pw = math.max(185, math.min(280, math.floor(innerW * 0.36)))
+        f._peersPane:SetWidth(pw)
+    end
+
+    if f._scanCard and f._recvCard then
+        local dw = math.floor((innerW - 8) / 2)
+        f._scanCard:SetWidth(dw)
+        f._recvCard:SetWidth(dw)
+        f._recvCard:ClearAllPoints()
+        f._recvCard:SetPoint("TOPLEFT", f._scanCard, "TOPRIGHT", 8, 0)
+    end
+
+    if f._pricePane then
+        local availH = math.max(100, h - 295)
+        local visibleRows = math.max(4, math.min(MAX_PRICE_ROWS, math.floor((availH - 42) / 19)))
+        self.visiblePriceRows = visibleRows
+    end
+
+    if AS.MapUI and AS.MapUI.Layout then
+        AS.MapUI:Layout()
+    end
+end
+
+function UI:Create()
+    if self.frame then return self.frame end
+
+    local frameTmpl = "PortraitFrameTemplate"
+    local okF, f = pcall(CreateFrame, "Frame", "AuctionatorShareFrame", UIParent, frameTmpl)
+    if not okF or not f then
+        frameTmpl = "BasicFrameTemplateWithInset"
+        okF, f = pcall(CreateFrame, "Frame", "AuctionatorShareFrame", UIParent, frameTmpl)
+    end
+    if not okF or not f then
+        frameTmpl = BACKDROP_TEMPLATE or "nil"
+        f = CreateFrame("Frame", "AuctionatorShareFrame", UIParent, BACKDROP_TEMPLATE)
+    end
+    local savedSize = AS.db and AS.db.settings and AS.db.settings.uiSize
+    local initW = (type(savedSize) == "table" and savedSize[1]) or DEFAULT_W
+    local initH = (type(savedSize) == "table" and savedSize[2]) or DEFAULT_H
+    f:SetSize(initW, initH)
+    f:SetPoint("CENTER")
+    f:SetFrameStrata("MEDIUM")
+    f:SetMovable(true)
+    f:EnableMouse(true)
+    if f.SetClampedToScreen then f:SetClampedToScreen(true) end
+    if f.SetResizable then f:SetResizable(true) end
+    if f.SetResizeBounds then
+        f:SetResizeBounds(MIN_W, MIN_H, MAX_W, MAX_H)
+    elseif f.SetMinResize then
+        f:SetMinResize(MIN_W, MIN_H)
+        if f.SetMaxResize then f:SetMaxResize(MAX_W, MAX_H) end
+    end
+
+    f:RegisterForDrag("LeftButton")
+    f:SetScript("OnDragStart", f.StartMoving)
+    f:SetScript("OnDragStop", function(selfFrame)
+        selfFrame:StopMovingOrSizing()
+        if AS.db and AS.db.settings then
+            local p, _, rp, x, y = selfFrame:GetPoint(1)
+            AS.db.settings.uiPos = { p, rp, x, y }
+        end
+    end)
+
+    -- Apply classic Azeroth portrait + title or standalone fallback chrome
+    if frameTmpl == "PortraitFrameTemplate" then
+        if f.SetTitle then f:SetTitle("AuctionatorShare  v" .. AS.version) end
+        if f.PortraitContainer and f.PortraitContainer.portrait and f.PortraitContainer.portrait.SetTexture then
+            f.PortraitContainer.portrait:SetTexture(TEX_COIN_ICON)
+        elseif f.SetPortraitTextureRaw then
+            pcall(f.SetPortraitTextureRaw, f, TEX_COIN_ICON)
+        end
+    elseif f.SetBackdrop then
+        leatherBox(f, 0.96, 0.72, 0.58, 0.30)
+        local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        title:SetPoint("TOPLEFT", 16, -12)
+        title:SetText("AuctionatorShare  |cffcbb380v" .. AS.version .. "|r")
+        local close = makeBtn(f, "X", 22, 20, function() f:Hide() end)
+        close:SetPoint("TOPRIGHT", -10, -9)
+    end
+
+    if UISpecialFrames then
+        UISpecialFrames[#UISpecialFrames + 1] = "AuctionatorShareFrame"
+    end
+
+    -- Subtle warm aged-stone inner background
+    local innerBg = f:CreateTexture(nil, "BACKGROUND")
+    innerBg:SetTexture(TEX_ROCK, "REPEAT", "REPEAT")
+    innerBg:SetPoint("TOPLEFT", 6, -28)
+    innerBg:SetPoint("BOTTOMRIGHT", -6, 6)
+    innerBg:SetVertexColor(0.32, 0.27, 0.22, 0.85)
+
+    -- Content container below title bar
+    local body = CreateFrame("Frame", nil, f)
+    body:SetPoint("TOPLEFT", 4, -56)
+    body:SetPoint("BOTTOMRIGHT", -4, 6)
+
+    -- Top toolbar: Simple Priority Mode (Auto | BNet | Guild | Off) + Actions + Scale
+    local modeAuto = makeBtn(body, "Auto", 46, 22, function()
+        AS.db.settings.mode = "auto"
+        AS:Fire("SETTINGS_CHANGED")
+    end)
+    modeAuto:SetPoint("TOPLEFT", 14, 0)
+
+    local modeBnet = makeBtn(body, "BNet", 44, 22, function()
+        AS.db.settings.mode = "bnet"
+        AS:Fire("SETTINGS_CHANGED")
+    end)
+    modeBnet:SetPoint("LEFT", modeAuto, "RIGHT", 3, 0)
+
+    local modeGuild = makeBtn(body, "Guild", 46, 22, function()
+        AS.db.settings.mode = "guild"
+        AS:Fire("SETTINGS_CHANGED")
+    end)
+    modeGuild:SetPoint("LEFT", modeBnet, "RIGHT", 3, 0)
+
+    local modeOff = makeBtn(body, "Off", 34, 22, function()
+        AS.db.settings.mode = "off"
+        AS:Fire("SETTINGS_CHANGED")
+    end)
+    modeOff:SetPoint("LEFT", modeGuild, "RIGHT", 3, 0)
+    f._modeBtns = { auto = modeAuto, bnet = modeBnet, guild = modeGuild, off = modeOff }
+
+    local scalePlus = makeBtn(body, "+", 20, 22, function()
+        local cur = (AS.db and AS.db.settings and AS.db.settings.uiScale) or 1.0
+        UI:SetWindowScale(cur + 0.10)
+    end)
+    scalePlus:SetPoint("TOPRIGHT", -14, 0)
+
+    local scaleLbl = body:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    scaleLbl:SetPoint("RIGHT", scalePlus, "LEFT", -4, 0)
+    scaleLbl:SetText("100%")
+    scaleLbl:SetTextColor(0.95, 0.88, 0.66, 1)
+    f._scaleLbl = scaleLbl
+
+    local scaleMinus = makeBtn(body, "-", 20, 22, function()
+        local cur = (AS.db and AS.db.settings and AS.db.settings.uiScale) or 1.0
+        UI:SetWindowScale(cur - 0.10)
+    end)
+    scaleMinus:SetPoint("RIGHT", scaleLbl, "LEFT", -4, 0)
+
+    local expBtn = makeBtn(body, "Export", 54, 22, function() UI:ShowExport() end)
+    expBtn:SetPoint("RIGHT", scaleMinus, "LEFT", -8, 0)
+
+    local pushBtn = makeBtn(body, "Push DB", 76, 22, function()
+        if not AS.Transport then return end
+        local qi = AS.Transport:QueueInfo()
+        if (qi.queued or 0) > 0 then
+            AS.Transport:ClearQueue()
+        else
+            AS.Transport:PushLocalSnapshot()
+        end
+        UI:Refresh()
+    end)
+    pushBtn:SetPoint("RIGHT", expBtn, "LEFT", -4, 0)
+    f._pushBtn = pushBtn
+
+    local syncBtn = makeBtn(body, "Sync", 46, 22, function()
+        if AS.Transport and AS.Transport.RequestSync then
+            local ok, why = AS.Transport:RequestSync()
+            if not ok then AS:LogFeed("Sync skipped: " .. tostring(why), "warn") end
+            UI:Refresh()
+        end
+    end)
+    syncBtn:SetPoint("RIGHT", pushBtn, "LEFT", -4, 0)
+
+    -- Status ribbon (Market key + Connection pill)
+    local ribbon = CreateFrame("Frame", nil, body, BACKDROP_TEMPLATE)
+    ribbon:SetHeight(24)
+    ribbon:SetPoint("TOPLEFT", 14, -27)
+    ribbon:SetPoint("TOPRIGHT", -14, -27)
+    leatherBox(ribbon, 0.85, 0.56, 0.44, 0.24)
+
+    local marketLbl = ribbon:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    marketLbl:SetPoint("LEFT", 10, 0)
+    marketLbl:SetTextColor(0.95, 0.86, 0.64, 1)
+    f._marketLbl = marketLbl
+
+    local statusTxt = ribbon:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    statusTxt:SetPoint("RIGHT", -10, 0)
+    f._statusTxt = statusTxt
+
+    -- Content page region
+    local pageTop = -56
+
+    -- Page 1: Leyline Web (Arcane astrolabe mind-map)
+    local pageMap = CreateFrame("Frame", nil, body)
+    pageMap:SetPoint("TOPLEFT", 0, pageTop)
+    pageMap:SetPoint("BOTTOMRIGHT", 0, 0)
+    f._pageMap = pageMap
+    if AS.MapUI and AS.MapUI.Create then
+        AS.MapUI:Create(pageMap)
+    end
+
+    -- Page 2: Live Feed
+    local pageLive = CreateFrame("Frame", nil, body)
+    pageLive:SetPoint("TOPLEFT", 0, pageTop)
+    pageLive:SetPoint("BOTTOMRIGHT", 0, 0)
+    pageLive:Hide()
+    f._pageLive = pageLive
+
+    local cPeers = makeCard(pageLive, "ONLINE ALLIES")
+    local cSynced = makeCard(pageLive, "ITEMS SYNCED")
+    local cPkts = makeCard(pageLive, "PACKETS (TX/RX)")
+    local cQueue = makeCard(pageLive, "TX QUEUE")
+    f._cardPeers, f._cardSynced, f._cardPkts, f._cardQueue = cPeers, cSynced, cPkts, cQueue
+    f._liveCards = { cPeers, cSynced, cPkts, cQueue }
+
+    local barBg = cQueue:CreateTexture(nil, "ARTWORK")
+    barBg:SetPoint("BOTTOMLEFT", 9, 6)
+    barBg:SetPoint("BOTTOMRIGHT", -9, 6)
+    barBg:SetHeight(5)
+    barBg:SetColorTexture(0.10, 0.08, 0.06, 0.9)
+    local barFill = cQueue:CreateTexture(nil, "OVERLAY")
+    barFill:SetPoint("LEFT", barBg, "LEFT", 0, 0)
+    barFill:SetHeight(5)
+    barFill:SetWidth(1)
+    barFill:SetColorTexture(0.95, 0.78, 0.25, 1)
+    f._barBg, f._barFill = barBg, barFill
+
+    local peersPane = CreateFrame("Frame", nil, pageLive, BACKDROP_TEMPLATE)
+    peersPane:SetPoint("TOPLEFT", 14, -64)
+    peersPane:SetPoint("BOTTOMLEFT", 14, 12)
+    peersPane:SetWidth(210)
+    leatherBox(peersPane, 0.90, 0.62, 0.49, 0.26)
+    f._peersPane = peersPane
+
+    local peersHdr = peersPane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    peersHdr:SetPoint("TOPLEFT", 10, -9)
+    peersHdr:SetText("ONLINE ALLIES")
+
+    for i = 1, MAX_PEER_ROWS do
+        local row = CreateFrame("Frame", nil, peersPane)
+        row:SetHeight(20)
+        row:SetPoint("TOPLEFT", 8, -26 - (i - 1) * 21)
+        row:SetPoint("TOPRIGHT", -8, -26 - (i - 1) * 21)
+
+        local dot = row:CreateTexture(nil, "ARTWORK")
+        dot:SetSize(7, 7)
+        dot:SetPoint("LEFT", 2, 0)
+        dot:SetColorTexture(0.32, 0.88, 0.48, 1)
+
+        local nameTxt = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        nameTxt:SetPoint("LEFT", dot, "RIGHT", 6, 0)
+        nameTxt:SetTextColor(1.0, 0.94, 0.78, 1)
+
+        local metaTxt = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        metaTxt:SetPoint("RIGHT", -2, 0)
+        metaTxt:SetTextColor(0.76, 0.70, 0.56, 1)
+
+        row._dot, row._name, row._meta = dot, nameTxt, metaTxt
+        row:Hide()
+        self.peerRows[i] = row
+    end
+
+    local feedPane = CreateFrame("Frame", nil, pageLive, BACKDROP_TEMPLATE)
+    feedPane:SetPoint("TOPLEFT", peersPane, "TOPRIGHT", 8, 0)
+    feedPane:SetPoint("BOTTOMRIGHT", -14, 12)
+    leatherBox(feedPane, 0.90, 0.62, 0.49, 0.26)
+
+    local feedHdr = feedPane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    feedHdr:SetPoint("TOPLEFT", 10, -9)
+    feedHdr:SetText("DISPATCH LOG")
+
+    for i = 1, MAX_FEED_ROWS do
+        local line = feedPane:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        line:SetPoint("TOPLEFT", 10, -26 - (i - 1) * 16)
+        line:SetPoint("TOPRIGHT", -10, -26 - (i - 1) * 16)
+        line:SetHeight(15)
+        line:Hide()
+        self.feedRows[i] = line
+    end
+
+    -- Page 3: Ledger & KPIs
+    local pageKpi = CreateFrame("Frame", nil, body)
+    pageKpi:SetPoint("TOPLEFT", 0, pageTop)
+    pageKpi:SetPoint("BOTTOMRIGHT", 0, 0)
+    pageKpi:Hide()
+    f._pageKpi = pageKpi
+
+    local kSent = makeCard(pageKpi, "ITEMS SENT")
+    local kRecv = makeCard(pageKpi, "ITEMS RECEIVED")
+    local kScans = makeCard(pageKpi, "LOCAL FULL SCANS")
+    local kDensity = makeCard(pageKpi, "PACKING DENSITY")
+    f._kpiSent, f._kpiRecv, f._kpiScans, f._kpiDensity = kSent, kRecv, kScans, kDensity
+    f._kpiCards = { kSent, kRecv, kScans, kDensity }
+
+    local scanCard = CreateFrame("Frame", nil, pageKpi, BACKDROP_TEMPLATE)
+    scanCard:SetSize(288, 66)
+    scanCard:SetPoint("TOPLEFT", 14, -64)
+    leatherBox(scanCard, 0.90, 0.62, 0.49, 0.26)
+    local scanTitle = scanCard:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    scanTitle:SetPoint("TOPLEFT", 10, -8)
+    scanTitle:SetText("LATEST LOCAL SCAN")
+    local scanLine1 = scanCard:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    scanLine1:SetPoint("TOPLEFT", 10, -26)
+    scanLine1:SetTextColor(1.0, 0.95, 0.82, 1)
+    local scanLine2 = scanCard:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    scanLine2:SetPoint("TOPLEFT", 10, -44)
+    scanLine2:SetTextColor(0.80, 0.72, 0.56, 1)
+    f._scanCard, f._scanLine1, f._scanLine2 = scanCard, scanLine1, scanLine2
+
+    local recvCard = CreateFrame("Frame", nil, pageKpi, BACKDROP_TEMPLATE)
+    recvCard:SetSize(288, 66)
+    recvCard:SetPoint("TOPLEFT", scanCard, "TOPRIGHT", 8, 0)
+    leatherBox(recvCard, 0.90, 0.62, 0.49, 0.26)
+    local recvTitle = recvCard:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    recvTitle:SetPoint("TOPLEFT", 10, -8)
+    recvTitle:SetTextColor(0.45, 0.92, 0.56, 1)
+    recvTitle:SetText("LATEST RECEIVED")
+    local recvLine1 = recvCard:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    recvLine1:SetPoint("TOPLEFT", 10, -26)
+    recvLine1:SetTextColor(1.0, 0.95, 0.82, 1)
+    local recvLine2 = recvCard:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    recvLine2:SetPoint("TOPLEFT", 10, -44)
+    recvLine2:SetTextColor(0.80, 0.72, 0.56, 1)
+    f._recvCard, f._recvLine1, f._recvLine2 = recvCard, recvLine1, recvLine2
+
+    local pricePane = CreateFrame("Frame", nil, pageKpi, BACKDROP_TEMPLATE)
+    pricePane:SetPoint("TOPLEFT", 14, -138)
+    pricePane:SetPoint("BOTTOMRIGHT", -14, 12)
+    leatherBox(pricePane, 0.90, 0.62, 0.49, 0.26)
+    f._pricePane = pricePane
+
+    local pHdr = pricePane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    pHdr:SetPoint("TOPLEFT", 10, -8)
+    pHdr:SetText("LATEST RECEIVED PRICES")
+
+    local colItem = pricePane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    colItem:SetPoint("TOPLEFT", 10, -24)
+    colItem:SetTextColor(0.76, 0.66, 0.46, 1)
+    colItem:SetText("ITEM")
+    local colPrice = pricePane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    colPrice:SetPoint("TOPRIGHT", -196, -24)
+    colPrice:SetTextColor(0.76, 0.66, 0.46, 1)
+    colPrice:SetText("PRICE")
+    local colQty = pricePane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    colQty:SetPoint("TOPRIGHT", -138, -24)
+    colQty:SetTextColor(0.76, 0.66, 0.46, 1)
+    colQty:SetText("QTY")
+    local colFrom = pricePane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    colFrom:SetPoint("TOPRIGHT", -60, -24)
+    colFrom:SetTextColor(0.76, 0.66, 0.46, 1)
+    colFrom:SetText("FROM")
+    local colAge = pricePane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    colAge:SetPoint("TOPRIGHT", -10, -24)
+    colAge:SetTextColor(0.76, 0.66, 0.46, 1)
+    colAge:SetText("AGE")
+
+    for i = 1, MAX_PRICE_ROWS do
+        local row = CreateFrame("Frame", nil, pricePane)
+        row:SetPoint("TOPLEFT", 8, -39 - (i - 1) * 19)
+        row:SetPoint("TOPRIGHT", -8, -39 - (i - 1) * 19)
+        row:SetHeight(18)
+        row:EnableMouse(true)
+
+        local rItem = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        rItem:SetPoint("LEFT", 2, 0)
+        rItem:SetTextColor(1.0, 0.94, 0.80, 1)
+        local rPrice = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        rPrice:SetPoint("RIGHT", -188, 0)
+        local rQty = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        rQty:SetPoint("RIGHT", -130, 0)
+        rQty:SetTextColor(0.84, 0.78, 0.66, 1)
+        local rFrom = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        rFrom:SetPoint("RIGHT", -52, 0)
+        rFrom:SetTextColor(0.45, 0.90, 0.62, 1)
+        local rAge = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        rAge:SetPoint("RIGHT", -2, 0)
+        rAge:SetTextColor(0.72, 0.65, 0.50, 1)
+
+        row:SetScript("OnEnter", function(selfRow)
+            if selfRow._itemID and GameTooltip and GameTooltip.SetOwner then
+                GameTooltip:SetOwner(selfRow, "ANCHOR_RIGHT")
+                if GameTooltip.SetItemByID then
+                    pcall(GameTooltip.SetItemByID, GameTooltip, selfRow._itemID)
+                end
+                GameTooltip:Show()
+            end
+        end)
+        row:SetScript("OnLeave", function()
+            if GameTooltip and GameTooltip.Hide then GameTooltip:Hide() end
+        end)
+
+        row._item, row._price, row._qty, row._from, row._age = rItem, rPrice, rQty, rFrom, rAge
+        row:Hide()
+        self.priceRows[i] = row
+    end
+
+    -- 3 classic bottom tabs anchored below the main frame
+    local tabMap = makeBottomTab(f, "Leyline Web", function() UI:SelectTab("map") end)
+    tabMap:SetPoint("TOPLEFT", f, "BOTTOMLEFT", 16, 4)
+    local tabLive = makeBottomTab(f, "Live Feed", function() UI:SelectTab("live") end)
+    tabLive:SetPoint("LEFT", tabMap, "RIGHT", 4, 0)
+    local tabKpi = makeBottomTab(f, "Ledger & KPIs", function() UI:SelectTab("kpi") end)
+    tabKpi:SetPoint("LEFT", tabLive, "RIGHT", 4, 0)
+    f._tabBtns = { map = tabMap, live = tabLive, kpi = tabKpi }
+
+    -- Native WoW bottom-right resize grip (right-click resets size & scale)
+    local grip = CreateFrame("Button", nil, f)
+    grip:SetSize(16, 16)
+    grip:SetPoint("BOTTOMRIGHT", -4, 4)
+    if grip.SetNormalTexture then grip:SetNormalTexture(TEX_GRAB_UP) end
+    if grip.SetHighlightTexture then grip:SetHighlightTexture(TEX_GRAB_HI) end
+    if grip.SetPushedTexture then grip:SetPushedTexture(TEX_GRAB_DN) end
+    grip:SetScript("OnMouseDown", function(_, button)
+        if button == "RightButton" then
+            UI:ResetLayout()
+        elseif f.StartSizing then
+            f:StartSizing("BOTTOMRIGHT")
+        end
+    end)
+    grip:SetScript("OnMouseUp", function()
+        f:StopMovingOrSizing()
+        if AS.db and AS.db.settings then
+            AS.db.settings.uiSize = { f:GetWidth(), f:GetHeight() }
+        end
+        UI:Reflow()
+    end)
+    grip:SetScript("OnEnter", function(selfGrip)
+        if GameTooltip and GameTooltip.SetOwner then
+            GameTooltip:SetOwner(selfGrip, "ANCHOR_RIGHT")
+            GameTooltip:AddLine("Resize Window", 1, 0.82, 0)
+            GameTooltip:AddLine("Drag to resize. Right-click to reset.", 0.9, 0.85, 0.7)
+            GameTooltip:Show()
+        end
+    end)
+    grip:SetScript("OnLeave", function()
+        if GameTooltip and GameTooltip.Hide then GameTooltip:Hide() end
+    end)
+
+    f:SetScript("OnSizeChanged", function()
+        UI:Reflow()
+    end)
+
+    -- Restore saved position & scale
+    local pos = AS.db and AS.db.settings and AS.db.settings.uiPos
+    if type(pos) == "table" and pos[1] then
+        f:ClearAllPoints()
+        f:SetPoint(pos[1], UIParent, pos[2] or pos[1], pos[3] or 0, pos[4] or 0)
+    end
+    local savedScale = (AS.db and AS.db.settings and AS.db.settings.uiScale) or 1.0
+    self.frame = f
+    self:SetWindowScale(savedScale)
+
+    -- 1s lightweight refresh while visible
+    local elapsed = 0
+    f:SetScript("OnUpdate", function(_, dt)
+        elapsed = elapsed + dt
+        if elapsed >= 1.0 then
+            elapsed = 0
+            UI:Refresh()
+        end
+    end)
+
+    f:Hide()
+    self:Reflow()
+    self:SelectTab(self.activeTab)
+    return f
+end
+
+local FEED_COLORS = {
+    info = { 0.92, 0.85, 0.70 },
+    tx   = { 1.00, 0.82, 0.30 },
+    rx   = { 0.38, 0.92, 0.56 },
+    warn = { 1.00, 0.55, 0.25 },
+    peer = { 0.65, 0.82, 1.00 },
+}
+
+function UI:Refresh()
+    local f = self.frame
+    if not f or not f:IsShown() then return end
+
+    local t = AS.Transport
+    local b = AS.Bridge
+    local s = AS.db and AS.db.settings or {}
+    local q = t and t:QueueInfo() or { queued = 0, batchTotal = 0, batchSent = 0, activeEncoding = "ascii" }
+
+    f._marketLbl:SetText(string.format("Realm: |cffffd100%s|r  [%s]", tostring(AS.marketKey or "?"), tostring(AS.marketTag or "?")))
+
+    local statusText, tone = "Off", "warn"
+    if t and t.StatusLabel then statusText, tone = t:StatusLabel() end
+    if tone == "ok" then
+        local autoTag = (s.autoSync ~= false) and " |cff95d5ff(Auto)|r" or ""
+        f._statusTxt:SetTextColor(0.38, 0.94, 0.56, 1)
+        f._statusTxt:SetText("Connected: " .. statusText .. autoTag)
+    else
+        f._statusTxt:SetTextColor(1.0, 0.72, 0.28, 1)
+        f._statusTxt:SetText(statusText)
+    end
+
+    if f._pushBtn then
+        if (q.queued or 0) > 0 then
+            setBtnText(f._pushBtn, "Stop (" .. tostring(q.queued) .. ")")
+        else
+            setBtnText(f._pushBtn, "Push DB")
+        end
+    end
+
+    local curMode = s.mode or "auto"
+    if curMode == "realm" then curMode = "auto" end
+    for k, btn in pairs(f._modeBtns) do setBtnActive(btn, k == curMode) end
+
+    local peers = t and t:GetOnlinePeers() or {}
+    local stats = t and t.stats or {}
+    local applied = b and b.appliedTotal or 0
+    local myCount = b and b:GetDBItemCount() or 0
+
+    -- Live Feed cards
+    f._cardPeers._value:SetText(tostring(#peers))
+    f._cardPeers._sub:SetText("You: " .. fmtCount(myCount) .. " items")
+    f._cardSynced._value:SetText(fmtCount(applied))
+    f._cardSynced._sub:SetText("Sent: " .. fmtCount(stats.itemsSent or 0))
+    local txPkts = stats.pricePktsSent or 0
+    local rxPkts = stats.pricePktsRecv or 0
+    local avg = txPkts > 0 and string.format("%.1f/pkt", (stats.itemsSent or 0) / txPkts) or "–"
+    f._cardPkts._value:SetText(txPkts .. " / " .. rxPkts)
+    f._cardPkts._sub:SetText("Avg " .. avg)
+    f._cardQueue._value:SetText(tostring(q.queued or 0))
+    local pct = (q.batchTotal or 0) > 0 and math.max(0, math.min(1, (q.batchSent or 0) / q.batchTotal)) or 0
+    local maxW = f._barBg.GetWidth and f._barBg:GetWidth() or 100
+    if maxW <= 1 then maxW = 100 end
+    f._barFill:SetWidth(math.max(1, maxW * pct))
+
+    -- Online allies list
+    local meName = AS:PlayerName()
+    local row1 = self.peerRows[1]
+    if row1 then
+        row1._dot:SetColorTexture(1.0, 0.82, 0.25, 1)
+        row1._name:SetText(meName .. " |cffc4ad7e(You)|r")
+        row1._meta:SetText(fmtCount(myCount) .. " items")
+        row1:Show()
+    end
+    for i = 2, MAX_PEER_ROWS do
+        local row = self.peerRows[i]
+        local p = peers[i - 1]
+        if p then
+            if p.via == "bnet" then
+                row._dot:SetColorTexture(0.68, 0.48, 1.0, 1)
+            else
+                row._dot:SetColorTexture(0.32, 0.88, 0.48, 1)
+            end
+            row._name:SetText(p.name)
+            local tag = p.via == "bnet" and "BN" or "CH"
+            row._meta:SetText(string.format("%s v%s · %s", tag, p.version or "?", relAge(p.lastSeen)))
+            row:Show()
+        else
+            row:Hide()
+        end
+    end
+
+    -- Dispatch log
+    for i = 1, MAX_FEED_ROWS do
+        local line = self.feedRows[i]
+        local e = AS.feed[i]
+        if e then
+            local c = FEED_COLORS[e.kind] or FEED_COLORS.info
+            line:SetTextColor(c[1], c[2], c[3], 1)
+            line:SetText("|cff8c7e64" .. e.clock .. "|r " .. e.text)
+            line:Show()
+        else
+            line:Hide()
+        end
+    end
+
+    -- Ledger & KPIs
+    local m = AS:Metrics() or {}
+    local lifeSent = m.totalItemsSent or 0
+    local lifeRecv = m.totalItemsRecv or 0
+    local lifeTxP = m.totalPacketsSent or 0
+    local lifeRxP = m.totalPacketsRecv or 0
+    local lifeScans = m.localFullScans or 0
+    local lifeAvg = lifeTxP > 0 and string.format("%.1f/pkt", lifeSent / lifeTxP) or "–"
+
+    f._kpiSent._value:SetText(fmtCount(lifeSent))
+    f._kpiSent._sub:SetText("Session: " .. fmtCount(stats.itemsSent or 0))
+    f._kpiRecv._value:SetText(fmtCount(lifeRecv))
+    f._kpiRecv._sub:SetText("Session: " .. fmtCount(applied))
+    f._kpiScans._value:SetText(tostring(lifeScans))
+    f._kpiScans._sub:SetText("Session: " .. tostring(b and b.sessionScans or 0))
+    f._kpiDensity._value:SetText(lifeAvg)
+    f._kpiDensity._sub:SetText(string.format("Pkts: %s / %s", fmtCount(lifeTxP), fmtCount(lifeRxP)))
+
+    local ls = m.lastScan
+    if ls then
+        local lsAvg = (ls.packets and ls.packets > 0) and string.format("%.1f/pkt", ls.items / ls.packets) or "–"
+        f._scanLine1:SetText(string.format("%s items in %s pkts (%s)", fmtCount(ls.items or 0), tostring(ls.packets or 0), lsAvg))
+        f._scanLine2:SetText(string.format("%s ago (%s) · %s", relAge(ls.ts), date("%H:%M:%S", ls.ts or time()), tostring(ls.enc or "?")))
+    else
+        f._scanLine1:SetText("No local scan yet")
+        f._scanLine2:SetText("Run a Full Scan in Auctionator to record")
+    end
+
+    local lr = m.lastRecv
+    if lr then
+        f._recvLine1:SetText(string.format("%s: +%d / %d items", tostring(lr.sender or "?"), lr.applied or 0, lr.total or 0))
+        f._recvLine2:SetText(string.format("%s ago · %dB · %s", relAge(lr.ts), lr.bytes or 0, tostring(lr.enc or "?")))
+    else
+        f._recvLine1:SetText("No peer data yet")
+        f._recvLine2:SetText("Waiting for price updates from allies")
+    end
+
+    local recent = b and b.recentPrices or {}
+    local maxRows = self.visiblePriceRows or 10
+    for i = 1, MAX_PRICE_ROWS do
+        local row = self.priceRows[i]
+        local entry = (i <= maxRows) and recent[i] or nil
+        if entry then
+            row._itemID = entry.id
+            row._item:SetText(resolveItemLabel(entry))
+            row._price:SetText(fmtMoney(entry.price))
+            row._qty:SetText("x" .. tostring(entry.qty or 1))
+            row._from:SetText(tostring(entry.sender or "?"))
+            row._age:SetText(relAge(entry.ts))
+            row:Show()
+        else
+            row._itemID = nil
+            row:Hide()
+        end
+    end
+
+    if self.activeTab == "map" and AS.MapUI and AS.MapUI.SyncPeers then
+        AS.MapUI:SyncPeers()
+    end
+end
+
+function UI:Show()
+    local f = self:Create()
+    if not f then return end
+    f:Show()
+    self:Reflow()
+    self:Refresh()
+end
+
+function UI:Toggle()
+    local f = self:Create()
+    if not f then return end
+    if f:IsShown() then
+        f:Hide()
+    else
+        f:Show()
+        self:Reflow()
+        self:Refresh()
+    end
+end
+
+for _, evt in ipairs({ "FEED_UPDATED", "PEERS_UPDATED", "STATS_UPDATED", "SETTINGS_CHANGED", "HOUSE_CHANGED" }) do
+    AS:RegisterCallback(evt, function() UI:Refresh() end)
+end

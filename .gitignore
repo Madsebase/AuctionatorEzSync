@@ -1,0 +1,6 @@
+dist/
+tests/__pycache__/
+*.pyc
+.luarc.json
+.DS_Store
+Thumbs.db

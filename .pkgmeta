@@ -1,0 +1,14 @@
+package-as: AuctionatorShare
+
+move-folders:
+  AuctionatorShare/AuctionatorShare: AuctionatorShare
+
+ignore:
+  - .github
+  - .gitignore
+  - .luarc.json
+  - assets
+  - dist
+  - tests
+  - CURSEFORGE.md
+  - README.md

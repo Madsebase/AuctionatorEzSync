@@ -1,0 +1,1497 @@
+-- AuctionatorShare: clean-room P2P transport, silent channel hiding, presence, and safety guards.
+local _, AS = ...
+local Codec = AS.Codec
+
+local Transport = {
+    PREFIX = "AucShare",
+    CHANNELS = { "AucShareLive1", "AucShareLive2" },
+    PASSWORD = "aucshare",
+    CHANNEL_BPS = 780,       -- ChatThrottleLib-grade sustained bytes/sec (CTL uses 800)
+    CHANNEL_BURST_BYTES = 3600, -- CTL uses 4000 bytes (~12 full 254B packets)
+    MSG_OVERHEAD = 40,       -- CTL per-message protocol overhead
+    MIN_FPS = 20,            -- halve rate and suppress burst below 20 FPS
+    BNET_BURST = 3,
+    BNET_RATE = 1.0,         -- 1 msg/s sustained on 4KB BNet Turbo Pipe
+    BNET_MAX_LEN = 3980,
+    PACE_FLOOR = 0.35,
+    OUTLIER_FACTOR = 4.0,    -- requires 2 distinct peers
+    MISMATCH_FACTOR = 2.5,
+    MISMATCH_LIMIT = 5,
+    MISMATCH_WINDOW = 3600,
+    MUTE_SECONDS = 86400,    -- 24h mute
+    PRESENCE_EVERY = 180,
+    PEER_TTL = 360,          -- consider peer online for 6 min
+    RELAY_FRESH_TTL = 90,    -- only count peers seen within 90s for parallel S1 slice split
+    DIGEST_SLICES = 32,
+    DIGEST_CACHE_TTL = 30,
+    AUTO_SCAN_MAX_AGE = 6 * 3600,
+    AUTO_PUSH_GAP = 30 * 60,
+    PROBE_BYTES = string.char(0x80, 0xFF, 0x01, 0x7F, 0xFD),
+    activeEncoding = "ascii",
+    channelIndex = 0,
+    channelName = nil,
+    channelID = nil,
+    channelBlocked = false,
+    peers = {},              -- sender -> { name, version, enc, items, shared, lastSeen, bnetID, via }
+    bnetPeers = {},          -- gameAccountID -> { name, lastSeen }
+    stats = {
+        sent = 0,
+        received = 0,
+        pricePktsSent = 0,
+        pricePktsRecv = 0,
+        bnetPktsSent = 0,
+        bnetPktsRecv = 0,
+        itemsSent = 0,
+        applied = 0,
+        droppedOutlier = 0,
+        muted = 0,
+        rotations = 0,
+        probesPassed = 0,
+        probesFailed = 0,
+    },
+}
+AS.Transport = Transport
+
+local queue = {}
+local bnetQueue = {}
+local bnetTokens = Transport.BNET_BURST
+local bnetTokenAt = nil
+local bnetHoldUntil = 0
+local bnetFailStreak = {}  -- gid -> consecutive send failures
+local batchTotal = 0
+local batchSent = 0
+local byteTokens = Transport.CHANNEL_BURST_BYTES
+local byteTokenAt = nil
+local cleanStreak = 0
+local paceScale = 1.0
+local holdUntil = 0
+
+local pendingOutliers = {} -- dbKey -> { senders = { [sender] = { price, ts } }, ts }
+local peerChecks = {}      -- dbKey -> { sender, price, ts }
+local mismatches = {}      -- sender -> { n, bad, at }
+local answeredRids = {}    -- rid -> clock
+local pendingReplies = {}  -- rid -> true
+local probeState = nil     -- { rid, resolved }
+local bnetProbes = {}      -- rid -> { gid, resolved }
+local digestCache = nil    -- { digest, ts, applied, scans }
+local singleBuf = {}
+local singlePending = false
+local presenceTicker = nil
+local flushTicker = nil
+
+local function now() return time() end
+local function clock() return GetTime and GetTime() or time() end
+
+local function mode()
+    local m = AS.db and AS.db.settings and AS.db.settings.mode or "auto"
+    if m == "realm" then return "auto" end
+    return m
+end
+
+local function effectiveEncoding()
+    return Transport.activeEncoding
+end
+
+local function bnetEncodingFor(gid)
+    local bp = gid and Transport.bnetPeers[gid]
+    if bp and bp.enc == "8bit" then return "8bit" end
+    return "ascii"
+end
+
+local function encCharOf(enc)
+    return enc == "8bit" and "8" or "a"
+end
+
+local function isMe(sender)
+    if type(sender) ~= "string" or AS.IsSecret(sender) then return false end
+    local fullMe = AS:PlayerName()
+    if type(fullMe) ~= "string" or fullMe == "" or fullMe == "You" then return false end
+    local short = sender:match("^([^%-]+)") or sender
+    local shortLow = short:lower()
+    if shortLow == fullMe:lower() then return true end
+    -- Fallback when sender omits surname (single-token names on non-Forever clients).
+    if not shortLow:find(" ", 1, true) and not fullMe:find(" ", 1, true) then
+        local first = UnitName and UnitName("player")
+        if type(first) == "string" and not AS.IsSecret(first) and shortLow == first:lower() then
+            return true
+        end
+    end
+    return false
+end
+
+local function pausedReason()
+    if mode() == "off" then return "Off" end
+    if AS:IsNeutralAH() then return "Paused: Blackwater" end
+    if InCombatLockdown and InCombatLockdown() then return "Paused: Combat" end
+    if IsInInstance then
+        local ok, inInst = pcall(IsInInstance)
+        if ok and inInst then return "Paused: Instance" end
+    end
+    if C_ChatInfo and C_ChatInfo.InChatMessagingLockdown then
+        local ok, locked = pcall(C_ChatInfo.InChatMessagingLockdown)
+        if ok and locked then return "Paused: Lockdown" end
+    end
+    return nil
+end
+
+function Transport:StatusLabel()
+    local why = pausedReason()
+    if why then return why, "warn" end
+    local m = mode()
+    local bnetCount = #self:ConfirmedBNetPeerIDs()
+    if m == "bnet" then
+        if bnetCount > 0 then
+            return string.format("BNet (%d)", bnetCount), "ok"
+        end
+        return "BNet (awaiting friends)", "warn"
+    end
+    if m == "guild" then
+        if IsInGuild and IsInGuild() then return "Guild", "ok" end
+        return "No Guild", "warn"
+    end
+    -- Auto cascade: BNet -> Realm -> Guild
+    local hasChan = (not self.channelBlocked) and self.channelName and self.channelID
+    if bnetCount > 0 and hasChan then
+        return string.format("BNet (%d) + %s", bnetCount, self.channelName), "ok"
+    elseif bnetCount > 0 then
+        return string.format("BNet (%d direct)", bnetCount), "ok"
+    elseif hasChan then
+        return self.channelName, "ok"
+    elseif IsInGuild and IsInGuild() then
+        return "Guild (fallback)", "ok"
+    end
+    return "Connecting...", "warn"
+end
+
+local function newRid()
+    return Codec.B36(math.random(36 ^ 2, 36 ^ 4 - 1))
+end
+
+---------------------------------------------------------------------------
+-- 24h mute list (anti-poisoning & channel takeover protection)
+---------------------------------------------------------------------------
+local function mutedTable()
+    if not AS.db then return nil end
+    AS.db.muted = AS.db.muted or {}
+    return AS.db.muted
+end
+
+local function normName(name)
+    if type(name) ~= "string" or name == "" or AS.IsSecret(name) then return nil end
+    return name:gsub("%s", ""):lower()
+end
+
+function Transport:Mute(name, why)
+    local tbl, k = mutedTable(), normName(name)
+    if not tbl or not k then return end
+    if not tbl[k] then self.stats.muted = self.stats.muted + 1 end
+    tbl[k] = { why = why, at = now() }
+    AS:LogFeed("Muted " .. tostring(name) .. " (" .. tostring(why) .. ")", "warn")
+    AS:Fire("STATS_UPDATED")
+end
+
+function Transport:IsMuted(name)
+    local tbl, k = mutedTable(), normName(name)
+    if not tbl or not k then return false end
+    local e = tbl[k]
+    if not e then return false end
+    if now() - (e.at or 0) > self.MUTE_SECONDS then
+        tbl[k] = nil
+        return false
+    end
+    return true
+end
+
+---------------------------------------------------------------------------
+-- Anti-poisoning: 4x outlier corroboration + 5-strike mismatch tracker
+---------------------------------------------------------------------------
+function Transport:CheckPrice(dbKey, price, ts, sender)
+    if self:IsMuted(sender) then return false end
+    local existing = AS.Bridge and AS.Bridge.localMeta and AS.Bridge.localMeta[dbKey]
+    local refPrice = existing and existing.price
+
+    if refPrice and refPrice > 0 then
+        local ratio = price > refPrice and (price / refPrice) or (refPrice / price)
+        if ratio >= self.OUTLIER_FACTOR then
+            local po = pendingOutliers[dbKey]
+            if not po or now() - po.ts > 600 then
+                po = { senders = {}, ts = now() }
+                pendingOutliers[dbKey] = po
+            end
+            po.senders[sender or "?"] = { price = price, ts = now() }
+            local agreed = false
+            for sName, entry in pairs(po.senders) do
+                if sName ~= (sender or "?") and entry.price and entry.price > 0 then
+                    local pairRatio = price > entry.price and (price / entry.price) or (entry.price / price)
+                    if pairRatio <= 1.5 then
+                        agreed = true
+                        break
+                    end
+                end
+            end
+            if not agreed then
+                self.stats.droppedOutlier = self.stats.droppedOutlier + 1
+                return false
+            end
+            pendingOutliers[dbKey] = nil
+        end
+    end
+
+    peerChecks[dbKey] = { sender = sender, price = price, ts = ts }
+    return true
+end
+
+function Transport:OnOwnPrice(dbKey, price, ts)
+    local e = peerChecks[dbKey]
+    if not e or not e.sender or not price or price <= 0 then return end
+    peerChecks[dbKey] = nil
+    if math.abs((ts or 0) - (e.ts or 0)) > self.MISMATCH_WINDOW then return end
+    local m = mismatches[e.sender]
+    if not m or (ts or now()) - (m.at or 0) > self.MISMATCH_WINDOW then
+        m = { n = 0, bad = 0, at = ts or now() }
+        mismatches[e.sender] = m
+    else
+        m.at = ts or now()
+    end
+    m.n = m.n + 1
+    if price > e.price * self.MISMATCH_FACTOR or price < e.price / self.MISMATCH_FACTOR then
+        m.bad = m.bad + 1
+    end
+    if m.bad >= self.MISMATCH_LIMIT and m.bad * 2 >= m.n and not self:IsMuted(e.sender) then
+        self:Mute(e.sender, "inaccurate prices")
+    end
+end
+
+local function pruneCaches()
+    local c = clock()
+    local t = now()
+    for rid, at in pairs(answeredRids) do
+        if (c - at) > 120 then answeredRids[rid] = nil end
+    end
+    for k, po in pairs(pendingOutliers) do
+        if (t - (po.ts or 0)) > 600 then pendingOutliers[k] = nil end
+    end
+    for k, pc in pairs(peerChecks) do
+        if (t - (pc.ts or 0)) > Transport.MISMATCH_WINDOW then peerChecks[k] = nil end
+    end
+    for s, m in pairs(mismatches) do
+        if (t - (m.at or 0)) > Transport.MISMATCH_WINDOW then mismatches[s] = nil end
+    end
+end
+---------------------------------------------------------------------------
+local function hideChannelFromChat(chanName)
+    if not chanName or not ChatFrame_RemoveChannel then return end
+    local maxWin = NUM_CHAT_WINDOWS or 10
+    for i = 1, maxWin do
+        local cf = rawget(_G, "ChatFrame" .. i)
+        if cf then
+            pcall(ChatFrame_RemoveChannel, cf, chanName)
+        end
+    end
+end
+
+local function resolveChannelID(name)
+    if not name or not GetChannelName then return nil end
+    local id = GetChannelName(name)
+    if type(id) == "number" and id > 0 then return id end
+    return nil
+end
+
+function Transport:JoinChannel(sameName)
+    if mode() ~= "auto" or self.channelBlocked then return end
+    if not sameName or self.channelIndex == 0 then
+        self.channelIndex = self.channelIndex + 1
+    end
+    local name = self.CHANNELS[self.channelIndex]
+    if not name then
+        self.channelIndex = 0
+        self.channelName = nil
+        self.channelID = nil
+        AS:LogFeed("All hidden channels exhausted – retrying in 5 min (Guild fallback active if available).", "warn")
+        if C_Timer and C_Timer.After then
+            C_Timer.After(300, function()
+                if mode() == "auto" and not Transport.channelBlocked and not Transport.channelID then
+                    Transport:JoinChannel(false)
+                end
+            end)
+        end
+        AS:Fire("STATS_UPDATED")
+        return
+    end
+    self.channelName = name
+    local join = JoinTemporaryChannel or JoinChannelByName
+    if join then pcall(join, name, self.PASSWORD) end
+    hideChannelFromChat(name)
+    self.channelID = resolveChannelID(name)
+    if self.channelID then
+        AS:LogFeed("Joined hidden channel " .. name, "info")
+        self:StartProbe()
+        self:SendPresence(true)
+    end
+    AS:Fire("STATS_UPDATED")
+end
+
+function Transport:LeaveChannel()
+    if self.channelName and LeaveChannelByName then
+        pcall(LeaveChannelByName, self.channelName)
+    end
+    self.channelName = nil
+    self.channelID = nil
+    AS:Fire("STATS_UPDATED")
+end
+
+function Transport:RotateChannel(why)
+    self.stats.rotations = self.stats.rotations + 1
+    AS:LogFeed("Rotating channel (" .. tostring(why) .. ")", "warn")
+    self:LeaveChannel()
+    self:JoinChannel(false)
+end
+
+local function isPricePacket(text)
+    local p = text:sub(1, 3)
+    return p == "P1," or p == "P2," or p == "P3," or p == "P4,"
+end
+
+local function onChannelNotice(kind, _, _, _, _, _, _, _, chanName)
+    if type(kind) ~= "string" then return end
+    if kind == "NOT_ALLOWED_IN_CHANNEL" then
+        if Transport.channelName and (type(chanName) ~= "string" or chanName:find(Transport.channelName, 1, true)) then
+            Transport.channelBlocked = true
+            Transport.channelID = nil
+            AS:LogFeed("Custom channel blocked by server – auto-failing over to Guild.", "warn")
+            AS:Fire("STATS_UPDATED")
+        end
+        return
+    end
+    if type(chanName) ~= "string" then return end
+    if not Transport.channelName or not chanName:find(Transport.channelName, 1, true) then return end
+    if kind == "YOU_JOINED" or kind == "YOU_CHANGED" then
+        hideChannelFromChat(Transport.channelName)
+        Transport.channelID = resolveChannelID(Transport.channelName)
+        AS:Fire("STATS_UPDATED")
+    end
+end
+
+local function onNoticeUser(kind, actor, _, chanName)
+    if type(kind) ~= "string" or type(chanName) ~= "string" then return end
+    if not Transport.channelName or not chanName:find(Transport.channelName, 1, true) then return end
+    if actor and isMe(actor) then return end
+    if kind == "PASSWORD_CHANGED" or kind == "MODERATION_ON"
+        or kind == "PLAYER_KICKED" or kind == "PLAYER_BANNED" then
+        if actor and actor ~= "" then Transport:Mute(actor, kind) end
+        Transport:RotateChannel(kind)
+    end
+end
+
+---------------------------------------------------------------------------
+-- Online peers & H1 presence
+---------------------------------------------------------------------------
+local function touchPeer(sender, fields)
+    if type(sender) ~= "string" or sender == "" or isMe(sender) then return nil end
+    local isNew = Transport.peers[sender] == nil
+    local p = Transport.peers[sender]
+    if not p then
+        p = {
+            name = sender,
+            version = "?",
+            enc = "?",
+            items = 0,
+            shared = 0,
+            lastSeen = now(),
+        }
+        Transport.peers[sender] = p
+    else
+        p.lastSeen = now()
+    end
+    if fields then
+        if fields.version then p.version = fields.version end
+        if fields.enc then p.enc = fields.enc end
+        if fields.items and fields.items > 0 then p.items = fields.items end
+        if fields.addShared then p.shared = (p.shared or 0) + fields.addShared end
+    end
+    if isNew then
+        AS:LogFeed(sender .. " is online.", "peer")
+        if AS.db and AS.db.settings and AS.db.settings.autoSync ~= false then
+            if C_Timer and C_Timer.After then
+                C_Timer.After(2.0, function() Transport:MaybeAutoPush() end)
+            end
+        end
+    end
+    AS:Fire("PEERS_UPDATED")
+    return p
+end
+
+function Transport:GetOnlinePeers()
+    local cutoff = now() - self.PEER_TTL
+    local list = {}
+    for sender, p in pairs(self.peers) do
+        if (p.lastSeen or 0) >= cutoff then
+            list[#list + 1] = p
+        else
+            self.peers[sender] = nil
+        end
+    end
+    table.sort(list, function(a, b)
+        return (a.lastSeen or 0) > (b.lastSeen or 0)
+    end)
+    return list
+end
+
+---------------------------------------------------------------------------
+-- Token bucket queue & sending
+---------------------------------------------------------------------------
+local function targetDist()
+    local m = mode()
+    if m == "guild" then
+        if IsInGuild and IsInGuild() then return "GUILD", nil end
+        return nil, nil
+    elseif m == "auto" then
+        if not Transport.channelBlocked then
+            local id = Transport.channelID or resolveChannelID(Transport.channelName)
+            Transport.channelID = id
+            if id then return "CHANNEL", id end
+        end
+        if IsInGuild and IsInGuild() then return "GUILD", nil end
+    end
+    return nil, nil
+end
+
+local function packetCost(text)
+    return #text + #Transport.PREFIX + Transport.MSG_OVERHEAD
+end
+
+local function refillByteTokens()
+    local t = clock()
+    if not byteTokenAt then byteTokenAt = t end
+    local dt = math.max(0, t - byteTokenAt)
+    byteTokenAt = t
+    local fpsScale = 1.0
+    local cap = Transport.CHANNEL_BURST_BYTES
+    if GetFramerate then
+        local ok, fps = pcall(GetFramerate)
+        if ok and type(fps) == "number" and fps > 0 and fps < Transport.MIN_FPS then
+            fpsScale = 0.5
+            cap = 1200
+        end
+    end
+    byteTokens = math.min(cap, byteTokens + dt * (Transport.CHANNEL_BPS * paceScale * fpsScale))
+end
+
+local function rawSend(text, dist, target)
+    if not (C_ChatInfo and C_ChatInfo.SendAddonMessage) then return false end
+    local ok, res = pcall(C_ChatInfo.SendAddonMessage, Transport.PREFIX, text, dist, target)
+    if not ok or res == false or (type(res) == "number" and res ~= 0) then
+        cleanStreak = 0
+        paceScale = math.max(Transport.PACE_FLOOR, paceScale * 0.65)
+        holdUntil = clock() + 3
+        return false
+    end
+    cleanStreak = cleanStreak + 1
+    if cleanStreak >= 10 and paceScale < 1.0 then
+        paceScale = math.min(1.0, paceScale + 0.05)
+        cleanStreak = 0
+    end
+    Transport.stats.sent = Transport.stats.sent + 1
+    local prefix2 = text:sub(1, 2)
+    if prefix2 == "P1" or prefix2 == "P2" or prefix2 == "P3" or prefix2 == "P4" then
+        Transport.stats.pricePktsSent = Transport.stats.pricePktsSent + 1
+        local m = AS:Metrics()
+        if m then
+            m.totalPacketsSent = (m.totalPacketsSent or 0) + 1
+        end
+    end
+    if prefix2 == "P1" or prefix2 == "P2" or prefix2 == "P3" or prefix2 == "P4" or prefix2 == "F1" or prefix2 == "S1" or prefix2 == "H1" then
+        AS:Fire("NET_FX", "tx", nil, prefix2, 0)
+    end
+    return true
+end
+
+function Transport:Enqueue(text, opts)
+    opts = opts or {}
+    local item = {
+        text = text,
+        priority = opts.priority,
+        replyTo = opts.replyTo,
+        force = opts.force,
+        isPrice = isPricePacket(text),
+    }
+    if opts.priority then
+        table.insert(queue, 1, item)
+    else
+        queue[#queue + 1] = item
+    end
+    if item.isPrice then
+        batchTotal = batchTotal + 1
+    end
+end
+
+function Transport:FlushOne()
+    if #queue == 0 then
+        if batchTotal > 0 and batchSent >= batchTotal then
+            batchTotal, batchSent = 0, 0
+        end
+        return false
+    end
+    local item = queue[1]
+    if not item.force and pausedReason() then return false end
+    if item.replyTo and answeredRids[item.replyTo] then
+        table.remove(queue, 1)
+        if item.isPrice then batchSent = batchSent + 1 end
+        return true
+    end
+    if clock() < holdUntil then return false end
+    refillByteTokens()
+    local cost = packetCost(item.text)
+    if byteTokens < cost and not (cost > Transport.CHANNEL_BURST_BYTES and byteTokens >= Transport.CHANNEL_BURST_BYTES) then
+        return false
+    end
+
+    local dist, target = targetDist()
+    if not dist then return false end
+
+    table.remove(queue, 1)
+    byteTokens = math.max(0, byteTokens - cost)
+    local sent = rawSend(item.text, dist, target)
+    if sent and item.isPrice then
+        batchSent = batchSent + 1
+        AS:Fire("STATS_UPDATED")
+    end
+    if #queue == 0 then
+        batchTotal, batchSent = 0, 0
+    end
+    return sent
+end
+
+function Transport:FlushBurst(maxN)
+    local sent = 0
+    local limit = maxN or 3
+    while sent < limit and self:FlushOne() do
+        sent = sent + 1
+    end
+    return sent
+end
+
+function Transport:FlushAll()
+    local sent = 0
+    while self:FlushOne() do
+        sent = sent + 1
+        if sent > 200 then break end
+    end
+    return sent
+end
+
+---------------------------------------------------------------------------
+-- Battle.net Turbo Pipe (C_BattleNet.SendGameData, up to 4KB / message)
+---------------------------------------------------------------------------
+local function bnetSendFn()
+    local cbn = rawget(_G, "C_BattleNet")
+    if cbn and type(cbn.SendGameData) == "function" then
+        return cbn.SendGameData
+    end
+    local legacy = rawget(_G, "BNSendGameData")
+    if type(legacy) == "function" then return legacy end
+    return nil
+end
+
+local function bnetRawSend(gameAccountID, text)
+    local fn = bnetSendFn()
+    if not fn or not gameAccountID then return false end
+    local ok, res = pcall(fn, gameAccountID, Transport.PREFIX, text)
+    if not ok or res == false then return false end
+    Transport.stats.sent = Transport.stats.sent + 1
+    Transport.stats.bnetPktsSent = Transport.stats.bnetPktsSent + 1
+    local prefix2 = text:sub(1, 2)
+    if prefix2 == "P1" or prefix2 == "P2" or prefix2 == "P3" or prefix2 == "P4" then
+        local m = AS:Metrics()
+        if m then m.totalPacketsSent = (m.totalPacketsSent or 0) + 1 end
+        AS:Fire("NET_FX", "tx", nil, "BNET", 0)
+    end
+    return true
+end
+
+local function refillBNetTokens()
+    local t = clock()
+    if not bnetTokenAt then bnetTokenAt = t end
+    local dt = math.max(0, t - bnetTokenAt)
+    bnetTokenAt = t
+    bnetTokens = math.min(Transport.BNET_BURST, bnetTokens + dt * Transport.BNET_RATE)
+end
+
+function Transport:EnqueueBNet(gameAccountID, text, priority)
+    local item = { gameAccountID = gameAccountID, text = text, isPrice = isPricePacket(text) }
+    if priority then
+        table.insert(bnetQueue, 1, item)
+    else
+        bnetQueue[#bnetQueue + 1] = item
+    end
+    if item.isPrice then batchTotal = batchTotal + 1 end
+end
+
+function Transport:FlushBNetOne()
+    if #bnetQueue == 0 or pausedReason() then return false end
+    if clock() < bnetHoldUntil then return false end
+    refillBNetTokens()
+    if bnetTokens < 1 then return false end
+    local item = bnetQueue[1]
+    bnetTokens = bnetTokens - 1
+    local ok = bnetRawSend(item.gameAccountID, item.text)
+    if not ok then
+        local gid = item.gameAccountID
+        bnetHoldUntil = clock() + 3
+        local fails = (bnetFailStreak[gid] or 0) + 1
+        bnetFailStreak[gid] = fails
+        local bp = self.bnetPeers[gid]
+        if bp and bp.enc == "8bit" and fails >= 2 then
+            bp.enc = "ascii"
+            AS:LogFeed("BNet send failed twice – downgraded " .. tostring(bp.name) .. " to Base91.", "warn")
+        end
+        return false
+    end
+    bnetFailStreak[item.gameAccountID] = 0
+    table.remove(bnetQueue, 1)
+    if item.isPrice then
+        batchSent = batchSent + 1
+        AS:Fire("STATS_UPDATED")
+    end
+    if #queue == 0 and #bnetQueue == 0 then
+        batchTotal, batchSent = 0, 0
+    end
+    return true
+end
+
+function Transport:FlushBNetBurst(maxN)
+    local sent = 0
+    local limit = maxN or 2
+    while sent < limit and self:FlushBNetOne() do
+        sent = sent + 1
+    end
+    return sent
+end
+
+function Transport:FlushBNetAll()
+    local sent = 0
+    while self:FlushBNetOne() do
+        sent = sent + 1
+        if sent > 200 then break end
+    end
+    return sent
+end
+
+local function resolveBNetSenderName(gameAccountID)
+    local cbn = rawget(_G, "C_BattleNet")
+    local bnGetNum = rawget(_G, "BNGetNumFriends")
+    if not (cbn and type(bnGetNum) == "function" and cbn.GetFriendAccountInfo) then
+        return "BNet#" .. tostring(gameAccountID)
+    end
+    local wowClient = rawget(_G, "BNET_CLIENT_WOW") or "WoW"
+    for i = 1, (bnGetNum() or 0) do
+        local acc = cbn.GetFriendAccountInfo(i)
+        if acc then
+            local g = acc.gameAccountInfo
+            if g and g.gameAccountID == gameAccountID and (not g.clientProgram or g.clientProgram == wowClient) then
+                return (type(g.characterName) == "string" and g.characterName ~= "" and g.characterName) or acc.accountName or ("BNet#" .. tostring(gameAccountID))
+            end
+            if cbn.GetFriendNumGameAccounts and cbn.GetFriendGameAccountInfo then
+                for j = 1, (cbn.GetFriendNumGameAccounts(i) or 0) do
+                    local gj = cbn.GetFriendGameAccountInfo(i, j)
+                    if gj and gj.gameAccountID == gameAccountID and (not gj.clientProgram or gj.clientProgram == wowClient) then
+                        return (type(gj.characterName) == "string" and gj.characterName ~= "" and gj.characterName) or acc.accountName or ("BNet#" .. tostring(gameAccountID))
+                    end
+                end
+            end
+        end
+    end
+    return "BNet#" .. tostring(gameAccountID)
+end
+
+function Transport:StartBNetProbe(gameAccountID)
+    if not gameAccountID or not bnetSendFn() then return end
+    local bp = self.bnetPeers[gameAccountID]
+    if bp and bp.probed then return end
+    if bp then bp.probed = true end
+    local rid = newRid()
+    bnetProbes[rid] = { gid = gameAccountID, resolved = false }
+    local msg = "E1," .. AS:MarketTag() .. "," .. rid .. "," .. self.PROBE_BYTES
+    self:EnqueueBNet(gameAccountID, msg, true)
+    self:FlushBNetBurst(2)
+    if C_Timer and C_Timer.After then
+        C_Timer.After(4, function()
+            local pr = bnetProbes[rid]
+            if pr and not pr.resolved then
+                pr.resolved = true
+                bnetProbes[rid] = nil
+                local p = Transport.bnetPeers[pr.gid]
+                if p and not p.enc then
+                    p.enc = "ascii"
+                    Transport.stats.probesFailed = Transport.stats.probesFailed + 1
+                    AS:LogFeed("BNet probe timed out – using Base91 for " .. tostring(p.name) .. ".", "warn")
+                    AS:Fire("STATS_UPDATED")
+                end
+            end
+        end)
+    end
+end
+
+local function handleBNetProbeEcho(rid, body, senderGameAccountID)
+    local pr = bnetProbes[rid]
+    if not pr or pr.resolved or pr.gid ~= senderGameAccountID then return end
+    pr.resolved = true
+    bnetProbes[rid] = nil
+    local p = Transport.bnetPeers[senderGameAccountID]
+    if not p then
+        p = { name = resolveBNetSenderName(senderGameAccountID), lastSeen = now(), probed = true }
+        Transport.bnetPeers[senderGameAccountID] = p
+    end
+    if body == Transport.PROBE_BYTES then
+        p.enc = "8bit"
+        Transport.stats.probesPassed = Transport.stats.probesPassed + 1
+        AS:LogFeed("BNet 8-bit probe passed for " .. tostring(p.name) .. ".", "info")
+    else
+        p.enc = "ascii"
+        Transport.stats.probesFailed = Transport.stats.probesFailed + 1
+        AS:LogFeed("BNet high bytes filtered – using Base91 for " .. tostring(p.name) .. ".", "warn")
+    end
+    AS:Fire("PEERS_UPDATED")
+    AS:Fire("STATS_UPDATED")
+end
+
+function Transport:ScanBNetFriends(wantReply)
+    local m = mode()
+    if m == "off" or m == "guild" or pausedReason() or not bnetSendFn() then return 0 end
+    local cbn = rawget(_G, "C_BattleNet")
+    local bnGetNum = rawget(_G, "BNGetNumFriends")
+    if not (cbn and type(bnGetNum) == "function" and cbn.GetFriendAccountInfo) then return 0 end
+    local wowClient = rawget(_G, "BNET_CLIENT_WOW") or "WoW"
+    local count = AS.Bridge and AS.Bridge:GetDBItemCount() or 0
+    local myName = AS:PlayerName()
+    local msg = "H1," .. AS:MarketTag() .. "," .. AS.version .. ",a," .. Codec.B36(count) .. "," .. (wantReply and "1" or "0") .. "," .. myName
+    local sent = 0
+    local seen = {}
+    for i = 1, (bnGetNum() or 0) do
+        local acc = cbn.GetFriendAccountInfo(i)
+        if acc then
+            local function pingGame(g)
+                if not g or not g.isOnline or not g.gameAccountID or seen[g.gameAccountID] then return end
+                if g.clientProgram and g.clientProgram ~= wowClient then return end
+                seen[g.gameAccountID] = true
+                self:EnqueueBNet(g.gameAccountID, msg, true)
+                sent = sent + 1
+            end
+            pingGame(acc.gameAccountInfo)
+            if cbn.GetFriendNumGameAccounts and cbn.GetFriendGameAccountInfo then
+                for j = 1, (cbn.GetFriendNumGameAccounts(i) or 0) do
+                    pingGame(cbn.GetFriendGameAccountInfo(i, j))
+                end
+            end
+        end
+    end
+    if sent > 0 then self:FlushBNetOne() end
+    return sent
+end
+
+function Transport:ConfirmedBNetPeerIDs()
+    local ids = {}
+    local cutoff = now() - self.PEER_TTL
+    for gid, p in pairs(self.bnetPeers) do
+        if (p.lastSeen or 0) >= cutoff then
+            ids[#ids + 1] = gid
+        else
+            self.bnetPeers[gid] = nil
+        end
+    end
+    return ids
+end
+
+function Transport:QueueInfo()
+    return {
+        queued = #queue + #bnetQueue,
+        bnetQueued = #bnetQueue,
+        batchTotal = batchTotal,
+        batchSent = batchSent,
+        activeEncoding = effectiveEncoding(),
+        channel = self.channelName,
+    }
+end
+
+---------------------------------------------------------------------------
+-- 8-bit transport self-probe (E1) & H1 presence
+---------------------------------------------------------------------------
+function Transport:StartProbe()
+    local dist = targetDist()
+    if not dist then return end
+    local rid = newRid()
+    probeState = { rid = rid, resolved = false }
+    local msg = "E1," .. AS:MarketTag() .. "," .. rid .. "," .. self.PROBE_BYTES
+    self:Enqueue(msg, { priority = true, force = true })
+    self:FlushOne()
+    if C_Timer and C_Timer.After then
+        C_Timer.After(5, function()
+            if probeState and probeState.rid == rid and not probeState.resolved then
+                probeState.resolved = true
+                Transport.activeEncoding = "ascii"
+                Transport.stats.probesFailed = Transport.stats.probesFailed + 1
+                AS:LogFeed("Probe timed out – using Base91 ASCII.", "warn")
+                AS:Fire("STATS_UPDATED")
+            end
+        end)
+    end
+end
+
+local function handleProbeEcho(rid, body)
+    if not probeState or probeState.rid ~= rid or probeState.resolved then return end
+    probeState.resolved = true
+    if body == Transport.PROBE_BYTES then
+        Transport.activeEncoding = "8bit"
+        Transport.stats.probesPassed = Transport.stats.probesPassed + 1
+        AS:LogFeed("Probe passed – using 8-bit binary mode.", "info")
+    else
+        Transport.activeEncoding = "ascii"
+        Transport.stats.probesFailed = Transport.stats.probesFailed + 1
+        AS:LogFeed("High bytes filtered – fell back to Base91.", "warn")
+    end
+    AS:Fire("STATS_UPDATED")
+end
+
+function Transport:SendPresence(wantReply, skipBNet)
+    if pausedReason() then return end
+    if not skipBNet then
+        self:ScanBNetFriends(wantReply)
+    end
+    local dist = targetDist()
+    if not dist then return end
+    local count = AS.Bridge and AS.Bridge:GetDBItemCount() or 0
+    local flag = wantReply and "1" or "0"
+    local msg = "H1," .. AS:MarketTag() .. "," .. AS.version .. "," .. encCharOf(effectiveEncoding()) .. "," .. Codec.B36(count) .. "," .. flag
+    self:Enqueue(msg, { priority = true })
+    self:FlushOne()
+end
+
+---------------------------------------------------------------------------
+-- 32-slice digest for S1 sync requests
+---------------------------------------------------------------------------
+function Transport.BuildDigest(records)
+    local slices = {}
+    for i = 1, Transport.DIGEST_SLICES do slices[i] = 0 end
+    for i = 1, #records do
+        local r = records[i]
+        local idx = (r.id % Transport.DIGEST_SLICES) + 1
+        slices[idx] = (slices[idx] * 31 + r.price + (r.min or 0)) % 1296
+    end
+    local parts = {}
+    for i = 1, Transport.DIGEST_SLICES do
+        local s = Codec.B36(slices[i])
+        if #s < 2 then s = "0" .. s end
+        parts[i] = s
+    end
+    return table.concat(parts)
+end
+
+---------------------------------------------------------------------------
+-- Public send APIs
+---------------------------------------------------------------------------
+function Transport:ClearQueue()
+    local dropped = #queue + #bnetQueue
+    queue = {}
+    bnetQueue = {}
+    batchTotal, batchSent = 0, 0
+    if dropped > 0 then
+        AS:LogFeed(string.format("Transmit queue stopped (%d pkts cleared).", dropped), "warn")
+    end
+    AS:Fire("STATS_UPDATED")
+    return dropped
+end
+
+function Transport:BroadcastScan(records, isFull, replyTo, opts)
+    if pausedReason() or type(records) ~= "table" or #records == 0 then return 0 end
+    opts = opts or {}
+    local mMode = mode()
+    local tag = AS:MarketTag()
+    local rid = replyTo or newRid()
+    local enc = effectiveEncoding()
+
+    -- 1) Direct BNet-only reply (for BNet S1 sync requests)
+    if opts.bnetOnly then
+        if mMode == "guild" then return 0 end
+        local bEnc = bnetEncodingFor(opts.bnetOnly)
+        local bnetPackets = Codec.PackBitstreamP4(records, tag, rid, bEnc, Codec.BNET_MAX_LEN)
+        for i = 1, #bnetPackets do
+            self:EnqueueBNet(opts.bnetOnly, bnetPackets[i], false)
+        end
+        if isFull and not replyTo then
+            local mAuto = AS:Metrics()
+            if mAuto then mAuto.lastAutoPushedAt = now() end
+        end
+        self.stats.itemsSent = self.stats.itemsSent + #records
+        local m = AS:Metrics()
+        if m then m.totalItemsSent = (m.totalItemsSent or 0) + #records end
+        AS:LogFeed(string.format("BNet sync reply: %d items in %d pkts (%s).", #records, #bnetPackets, bEnc), "tx")
+        self:FlushBNetBurst(2)
+        AS:Fire("STATS_UPDATED")
+        return #bnetPackets
+    end
+
+    -- 2) Priority 1: Battle.net Turbo Pipe (4KB P4, 8-bit w/ Base91 fallback)
+    local bnetPktsCount = 0
+    local bnetIDs = (mMode ~= "guild") and self:ConfirmedBNetPeerIDs() or {}
+    if #bnetIDs > 0 then
+        local ids8, idsA = {}, {}
+        for _, gid in ipairs(bnetIDs) do
+            if bnetEncodingFor(gid) == "8bit" then
+                ids8[#ids8 + 1] = gid
+            else
+                idsA[#idsA + 1] = gid
+            end
+        end
+        if #ids8 > 0 then
+            local p8 = Codec.PackBitstreamP4(records, tag, rid, "8bit", Codec.BNET_MAX_LEN)
+            for _, gid in ipairs(ids8) do
+                for i = 1, #p8 do self:EnqueueBNet(gid, p8[i], false) end
+            end
+            bnetPktsCount = bnetPktsCount + #p8
+        end
+        if #idsA > 0 then
+            local pA = Codec.PackBitstreamP4(records, tag, rid, "ascii", Codec.BNET_MAX_LEN)
+            for _, gid in ipairs(idsA) do
+                for i = 1, #pA do self:EnqueueBNet(gid, pA[i], false) end
+            end
+            bnetPktsCount = bnetPktsCount + #pA
+        end
+        AS:LogFeed(string.format("BNet Turbo: %d items in %d pkts -> %d friend(s).", #records, bnetPktsCount, #bnetIDs), "tx")
+        self:FlushBNetBurst(2)
+    end
+
+    -- Smart cascade: skip redundant Realm/Guild send if BNet-only OR every online peer is already on BNet.
+    local needChannel = (mMode == "guild")
+    if mMode == "auto" then
+        local online = self:GetOnlinePeers()
+        if #bnetIDs == 0 or #online == 0 then
+            needChannel = true
+        else
+            for i = 1, #online do
+                if not online[i].bnetID then
+                    needChannel = true
+                    break
+                end
+            end
+        end
+    end
+
+    local chCount = 0
+    if needChannel and targetDist() then
+        local packets = Codec.PackBitstreamP4(records, tag, rid, enc, Codec.MAX_PACKET_LEN)
+        for i = 1, #packets do
+            self:Enqueue(packets[i], { replyTo = replyTo })
+        end
+        chCount = #packets
+        if isFull and not replyTo then
+            local maxMin = 0
+            for i = 1, #records do
+                if records[i].min and records[i].min > maxMin then maxMin = records[i].min end
+            end
+            if maxMin == 0 then maxMin = math.floor(now() / 60) end
+            self:Enqueue("F1," .. tag .. "," .. rid .. "," .. Codec.B36(maxMin) .. "," .. Codec.B36(#records), { priority = true })
+        end
+        AS:LogFeed(string.format("Queued %d items (%d pkts, P4/%s).", #records, chCount, enc), "tx")
+        self:FlushBurst(3)
+    end
+
+    local sentAny = (#bnetIDs > 0 or chCount > 0)
+    if sentAny then
+        if isFull and not replyTo then
+            local mAuto = AS:Metrics()
+            if mAuto then mAuto.lastAutoPushedAt = now() end
+        end
+        self.stats.itemsSent = self.stats.itemsSent + #records
+        local m = AS:Metrics()
+        if m then
+            m.totalItemsSent = (m.totalItemsSent or 0) + #records
+        end
+        AS:Fire("STATS_UPDATED")
+    end
+    return chCount + bnetPktsCount
+end
+
+function Transport:PushLocalSnapshot()
+    if pausedReason() then return 0, 0 end
+    local recs = AS.Bridge and AS.Bridge:CollectSnapshot(0, nil, { todayOnly = true }) or {}
+    if #recs == 0 then
+        AS:LogFeed("No items scanned today to push.", "warn")
+        return 0, 0
+    end
+    local pkts = self:BroadcastScan(recs, #recs >= 25)
+    return #recs, pkts
+end
+
+function Transport:MaybeAutoPush()
+    if pausedReason() or #queue > 0 or #bnetQueue > 0 then return 0, 0 end
+    local s = AS.db and AS.db.settings
+    if s and s.autoSync == false then return 0, 0 end
+    if #self:GetOnlinePeers() == 0 then return 0, 0 end
+    local m = AS:Metrics()
+    if not m then return 0, 0 end
+    local t = now()
+    local lastScan = m.lastLocalScanAt or 0
+    local lastPush = m.lastAutoPushedAt or 0
+    local scanRecent = lastScan > 0 and (t - lastScan) <= self.AUTO_SCAN_MAX_AGE
+    local alreadyPushed = lastPush >= lastScan and (t - lastPush) < self.AUTO_PUSH_GAP
+    if alreadyPushed then return 0, 0 end
+    local recs = AS.Bridge and AS.Bridge:CollectSnapshot(0, nil, { todayOnly = true }) or {}
+    if #recs == 0 then return 0, 0 end
+    if not scanRecent then return 0, 0 end
+    m.lastAutoPushedAt = t
+    local pkts = self:BroadcastScan(recs, #recs >= 25)
+    AS:LogFeed(string.format("Auto-push started (%d today's items).", #recs), "tx")
+    return #recs, pkts
+end
+
+function Transport:ScheduleAutoStart()
+    local function run()
+        if pausedReason() then return end
+        local s = AS.db and AS.db.settings
+        if s and s.autoSync == false then return end
+        if mode() == "off" then return end
+        self:RequestSync()
+        self:MaybeAutoPush()
+    end
+    if C_Timer and C_Timer.After then
+        C_Timer.After(4.0, run)
+    else
+        run()
+    end
+end
+
+function Transport:QueueSingle(rec)
+    if pausedReason() or not rec then return end
+    singleBuf[#singleBuf + 1] = rec
+    if singlePending then return end
+    singlePending = true
+    local function flush()
+        singlePending = false
+        if #singleBuf == 0 then return end
+        local batch = singleBuf
+        singleBuf = {}
+        Transport:BroadcastScan(batch, false)
+    end
+    if C_Timer and C_Timer.After then
+        C_Timer.After(2, flush)
+    else
+        flush()
+    end
+end
+
+function Transport:RequestSync(sinceTs)
+    local why = pausedReason()
+    if why then return false, why end
+    local applied = AS.Bridge and AS.Bridge.appliedTotal or 0
+    local scans = AS.Bridge and AS.Bridge.sessionScans or 0
+    local t = now()
+    local digest
+    if not sinceTs and digestCache and (t - digestCache.ts) < self.DIGEST_CACHE_TTL
+        and digestCache.applied == applied and digestCache.scans == scans then
+        digest = digestCache.digest
+    else
+        local snap = AS.Bridge and AS.Bridge:CollectSnapshot(sinceTs or 0) or {}
+        digest = self.BuildDigest(snap)
+        if not sinceTs then
+            digestCache = { digest = digest, ts = t, applied = applied, scans = scans }
+        end
+    end
+    local sinceMin = math.floor((sinceTs or (t - 3600)) / 60)
+    local rid = newRid()
+    local msg = "S1," .. AS:MarketTag() .. "," .. rid .. "," .. Codec.B36(sinceMin) .. "," .. digest
+    local mMode = mode()
+    local bnetIDs = (mMode ~= "guild") and self:ConfirmedBNetPeerIDs() or {}
+    if #bnetIDs > 0 then
+        for _, gid in ipairs(bnetIDs) do
+            self:EnqueueBNet(gid, msg, true)
+        end
+        self:FlushBNetBurst(2)
+    end
+    if mMode ~= "bnet" then
+        self:Enqueue(msg, { priority = true })
+        self:FlushOne()
+    end
+    AS:LogFeed("Requested sync from peers.", "tx")
+    return true, rid
+end
+
+local function computeSyncDiff(sinceStr, digest)
+    local sinceMin = Codec.N36(sinceStr)
+    if not sinceMin then return nil end
+    local snap = AS.Bridge and AS.Bridge:CollectSnapshot(sinceMin * 60) or {}
+    if #snap == 0 then return nil end
+    local mine = Transport.BuildDigest(snap)
+    local diff = {}
+    local useDigest = (#digest == Transport.DIGEST_SLICES * 2 and #mine == Transport.DIGEST_SLICES * 2)
+    for i = 1, #snap do
+        local r = snap[i]
+        if not useDigest then
+            diff[#diff + 1] = r
+        else
+            local sIdx = ((r.id % Transport.DIGEST_SLICES) * 2) + 1
+            if digest:sub(sIdx, sIdx + 1) ~= mine:sub(sIdx, sIdx + 1) then
+                diff[#diff + 1] = r
+            end
+        end
+    end
+    return #diff > 0 and diff or nil
+end
+
+local function touchBNetPeer(gid, peerName)
+    local bp = Transport.bnetPeers[gid]
+    if not bp then
+        bp = { name = peerName, lastSeen = now() }
+        Transport.bnetPeers[gid] = bp
+    else
+        if peerName and peerName ~= "" then bp.name = peerName end
+        bp.lastSeen = now()
+    end
+    return bp
+end
+
+---------------------------------------------------------------------------
+-- Inbound message handler
+---------------------------------------------------------------------------
+local function onAddonMessage(prefix, text, dist, sender)
+    if prefix ~= Transport.PREFIX or type(text) ~= "string" then return end
+    if AS.IsSecret(text) or AS.IsSecret(sender) then return end
+
+    -- Check E1 probe echo before skipping self-sent messages.
+    local eTag, eRid, eBody = text:match("^E1,([^,]+),([^,]+),(.*)$")
+    if eTag then
+        if isMe(sender) and eTag == AS:MarketTag() then
+            handleProbeEcho(eRid, eBody)
+        end
+        return
+    end
+
+    if isMe(sender) then return end
+    local curMode = mode()
+    if curMode == "off" or curMode == "bnet" or AS:IsNeutralAH() then return end
+    if dist == "CHANNEL" and curMode ~= "auto" then return end
+    if Transport:IsMuted(sender) then return end
+
+    local myTag = AS:MarketTag()
+    Transport.stats.received = Transport.stats.received + 1
+
+    -- H1 presence
+    local hTag, hVer, hEnc, hItems, hReply = text:match("^H1,([^,]+),([^,]+),([^,]+),([^,]+),([01])$")
+    if hTag then
+        if hTag ~= myTag then return end
+        local encLabel = hEnc == "8" and "8bit" or (hEnc == "a" and "ascii" or "?")
+        touchPeer(sender, { version = hVer, enc = encLabel, items = Codec.N36(hItems) or 0 })
+        AS:Fire("NET_FX", "rx", sender, "H1", 0)
+        if hReply == "1" and not pausedReason() then
+            local wait = 0.4 + math.random() * 1.4
+            if C_Timer and C_Timer.After then
+                C_Timer.After(wait, function() Transport:SendPresence(false, true) end)
+            else
+                Transport:SendPresence(false, true)
+            end
+        end
+        return
+    end
+
+    -- P1 / P2 packed price batch
+    if isPricePacket(text) then
+        local pkt = Codec.UnpackPacket(text)
+        if not pkt or pkt.tag ~= myTag then return end
+        Transport.stats.pricePktsRecv = Transport.stats.pricePktsRecv + 1
+        answeredRids[pkt.rid] = clock()
+        pendingReplies[pkt.rid] = nil
+        local applied = AS.Bridge and AS.Bridge:ApplyPeerRecords(sender, pkt.records) or 0
+        Transport.stats.applied = Transport.stats.applied + applied
+        local m = AS:Metrics()
+        if m then
+            m.totalPacketsRecv = (m.totalPacketsRecv or 0) + 1
+            m.lastRecv = {
+                ts = now(),
+                sender = sender,
+                applied = applied,
+                total = #pkt.records,
+                bytes = #text,
+                enc = pkt.enc,
+            }
+        end
+        touchPeer(sender, { enc = pkt.enc, addShared = applied })
+        AS:Fire("NET_FX", "rx", sender, pkt.proto or "P2", applied > 0 and applied or #pkt.records)
+        if applied > 0 then
+            AS:LogFeed(string.format("%s -> +%d items (%s)", sender, applied, pkt.enc), "rx")
+        end
+        AS:Fire("STATS_UPDATED")
+        return
+    end
+
+    local kind, tag, rid, body = text:match("^(%a%d),([^,]+),([^,]+),(.*)$")
+    if not kind or tag ~= myTag then return end
+    touchPeer(sender)
+
+    if kind == "F1" then
+        local _, countStr = body:match("^([^,]+),([^,]+)$")
+        local n = Codec.N36(countStr) or 0
+        if n > 0 then touchPeer(sender, { items = n }) end
+        AS:Fire("NET_FX", "rx", sender, "F1", n)
+        AS:LogFeed(string.format("%s started scan share (%d items).", sender, n), "rx")
+    elseif kind == "Q1" then
+        if pausedReason() or answeredRids[rid] then return end
+        local wanted = {}
+        for tok in body:gmatch("[^;]+") do
+            local id = Codec.N36(tok)
+            if id then wanted[id] = true end
+        end
+        local snap = AS.Bridge and AS.Bridge:CollectSnapshot(0) or {}
+        local reply = {}
+        for i = 1, #snap do
+            if wanted[snap[i].id] then reply[#reply + 1] = snap[i] end
+        end
+        if #reply > 0 then
+            pendingReplies[rid] = true
+            local wait = 0.5 + math.random() * 2.0
+            local function send()
+                if not pendingReplies[rid] or answeredRids[rid] then return end
+                pendingReplies[rid] = nil
+                Transport:BroadcastScan(reply, false, rid)
+            end
+            if C_Timer and C_Timer.After then C_Timer.After(wait, send) else send() end
+        end
+    elseif kind == "S1" then
+        AS:Fire("NET_FX", "rx", sender, "S1", 0)
+        if pausedReason() or answeredRids[rid] then return end
+        local sinceStr, digest = body:match("^([^,]+),(.*)$")
+        local diff = sinceStr and computeSyncDiff(sinceStr, digest) or nil
+        if diff then
+            local pInfo = Transport.peers[sender]
+            if pInfo and pInfo.bnetID then
+                answeredRids[rid] = clock()
+                pendingReplies[rid] = nil
+                Transport:BroadcastScan(diff, false, rid, { bnetOnly = pInfo.bnetID })
+                return
+            end
+
+            -- Multi-peer parallel S1 slice relay: only count freshly seen (< 90s) peers.
+            local seenResp = {}
+            local responders = {}
+            local function addResp(nm)
+                local nk = normName(nm)
+                if nk and not seenResp[nk] then
+                    seenResp[nk] = true
+                    responders[#responders + 1] = { key = nk, name = nm }
+                end
+            end
+            local senderKey = normName(sender)
+            local myName = AS:PlayerName()
+            local myKey = normName(myName)
+            addResp(myName)
+            local freshCutoff = now() - Transport.RELAY_FRESH_TTL
+            local online = Transport:GetOnlinePeers()
+            for i = 1, #online do
+                local okPeer = normName(online[i].name)
+                if okPeer and okPeer ~= senderKey and (online[i].lastSeen or 0) >= freshCutoff then
+                    addResp(online[i].name)
+                end
+            end
+            table.sort(responders, function(a, b) return a.key < b.key end)
+            local numResp = #responders
+            local myRank = 0
+            for i = 1, numResp do
+                if responders[i].key == myKey then
+                    myRank = i - 1
+                    break
+                end
+            end
+
+            if numResp > 1 then
+                local myDiff = {}
+                for i = 1, #diff do
+                    local r = diff[i]
+                    if ((r.id % Transport.DIGEST_SLICES) % numResp) == myRank then
+                        myDiff[#myDiff + 1] = r
+                    end
+                end
+                if #myDiff > 0 then
+                    local myRid = rid .. "r" .. myRank
+                    pendingReplies[myRid] = true
+                    local wait = 0.25 + myRank * 0.25
+                    local function send()
+                        if not pendingReplies[myRid] or answeredRids[myRid] then return end
+                        pendingReplies[myRid] = nil
+                        Transport:BroadcastScan(myDiff, false, myRid)
+                    end
+                    if C_Timer and C_Timer.After then C_Timer.After(wait, send) else send() end
+                end
+            else
+                pendingReplies[rid] = true
+                local wait = 0.5 + math.random() * 3.0
+                local function send()
+                    if not pendingReplies[rid] or answeredRids[rid] then return end
+                    pendingReplies[rid] = nil
+                    Transport:BroadcastScan(diff, false, rid)
+                end
+                if C_Timer and C_Timer.After then C_Timer.After(wait, send) else send() end
+            end
+        end
+    end
+end
+
+function Transport:Report()
+    local s = self.stats
+    AS:Print(string.format("peers=%d sent=%d recv=%d applied=%d outliers=%d muted=%d probes=%d/%d",
+        #self:GetOnlinePeers(), s.sent, s.received, s.applied, s.droppedOutlier, s.muted,
+        s.probesPassed, s.probesFailed))
+end
+
+AS:On("PLAYER_LOGIN", function()
+    if C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix then
+        pcall(C_ChatInfo.RegisterAddonMessagePrefix, Transport.PREFIX)
+    end
+    Transport:JoinChannel(false)
+    if mode() == "guild" then
+        Transport:SendPresence(true)
+    end
+    if C_Timer and C_Timer.NewTicker then
+        if flushTicker then flushTicker:Cancel() end
+        flushTicker = C_Timer.NewTicker(0.15, function()
+            Transport:FlushBurst(3)
+            Transport:FlushBNetBurst(2)
+        end)
+        if presenceTicker then presenceTicker:Cancel() end
+        presenceTicker = C_Timer.NewTicker(Transport.PRESENCE_EVERY, function()
+            pruneCaches()
+            Transport:SendPresence(false)
+        end)
+    end
+    Transport:ScanBNetFriends(true)
+    Transport:ScheduleAutoStart()
+end)
+
+AS:On("PLAYER_ENTERING_WORLD", function()
+    byteTokens = math.min(byteTokens, 600)
+    holdUntil = math.max(holdUntil, clock() + 2.5)
+end)
+
+local function onBNAddonMessage(prefix, text, _, senderGameAccountID)
+    if prefix ~= Transport.PREFIX or type(text) ~= "string" or not senderGameAccountID then return end
+    local curMode = mode()
+    if AS.IsSecret(text) or curMode == "off" or curMode == "guild" or AS:IsNeutralAH() then return end
+
+    local myTag = AS:MarketTag()
+    Transport.stats.received = Transport.stats.received + 1
+    Transport.stats.bnetPktsRecv = Transport.stats.bnetPktsRecv + 1
+
+    -- E1/E2 8-bit probe ping/pong over Battle.net
+    local eTag, eRid, eBody = text:match("^E1,([^,]+),([^,]+),(.*)$")
+    if eTag then
+        if eTag == myTag then
+            local echo = "E2," .. myTag .. "," .. eRid .. "," .. eBody
+            Transport:EnqueueBNet(senderGameAccountID, echo, true)
+            Transport:FlushBNetBurst(2)
+        end
+        return
+    end
+    local e2Tag, e2Rid, e2Body = text:match("^E2,([^,]+),([^,]+),(.*)$")
+    if e2Tag then
+        if e2Tag == myTag then
+            handleBNetProbeEcho(e2Rid, e2Body, senderGameAccountID)
+        end
+        return
+    end
+
+    -- H1 presence over Battle.net (may include trailing sender full name)
+    local hTag, hVer, hEnc, hItems, hReply, hName = text:match("^H1,([^,]+),([^,]+),([^,]+),([^,]+),([01]),?(.*)$")
+    if hTag then
+        if hTag ~= myTag then return end
+        local peerName = (type(hName) == "string" and hName ~= "") and hName or resolveBNetSenderName(senderGameAccountID)
+        if isMe(peerName) then return end
+        local bp = touchBNetPeer(senderGameAccountID, peerName)
+        local p = touchPeer(peerName, { version = hVer, enc = hEnc == "8" and "8bit" or "ascii", items = Codec.N36(hItems) or 0 })
+        if p then
+            p.bnetID = senderGameAccountID
+            p.via = "bnet"
+        end
+        AS:Fire("NET_FX", "rx", peerName, "BNET", 0)
+        if hReply == "1" and not pausedReason() then
+            local count = AS.Bridge and AS.Bridge:GetDBItemCount() or 0
+            local reply = "H1," .. myTag .. "," .. AS.version .. ",a," .. Codec.B36(count) .. ",0," .. AS:PlayerName()
+            Transport:EnqueueBNet(senderGameAccountID, reply, true)
+            Transport:FlushBNetOne()
+        end
+        if not bp.probed and not pausedReason() then
+            Transport:StartBNetProbe(senderGameAccountID)
+        end
+        return
+    end
+
+    -- S1 sync request over Battle.net Turbo Pipe
+    local sTag, sRid, sSince, sDigest = text:match("^S1,([^,]+),([^,]+),([^,]+),(.*)$")
+    if sTag then
+        if sTag ~= myTag or pausedReason() or answeredRids[sRid] then return end
+        local existingBp = Transport.bnetPeers[senderGameAccountID]
+        local peerName = (existingBp and existingBp.name) or resolveBNetSenderName(senderGameAccountID)
+        if isMe(peerName) then return end
+        touchBNetPeer(senderGameAccountID, peerName)
+        answeredRids[sRid] = clock()
+        local diff = computeSyncDiff(sSince, sDigest)
+        if diff then
+            Transport:BroadcastScan(diff, false, sRid, { bnetOnly = senderGameAccountID })
+        end
+        return
+    end
+
+    -- P1 / P2 / P3 / P4 packed price batch over Battle.net Turbo Pipe
+    if isPricePacket(text) then
+        local pkt = Codec.UnpackPacket(text)
+        if not pkt or pkt.tag ~= myTag then return end
+        local existingBp = Transport.bnetPeers[senderGameAccountID]
+        local peerName = (existingBp and existingBp.name) or resolveBNetSenderName(senderGameAccountID)
+        if isMe(peerName) then return end
+        touchBNetPeer(senderGameAccountID, peerName)
+        Transport.stats.pricePktsRecv = Transport.stats.pricePktsRecv + 1
+        local applied = AS.Bridge and AS.Bridge:ApplyPeerRecords(peerName, pkt.records) or 0
+        Transport.stats.applied = Transport.stats.applied + applied
+        local m = AS:Metrics()
+        if m then
+            m.totalPacketsRecv = (m.totalPacketsRecv or 0) + 1
+            m.lastRecv = {
+                ts = now(),
+                sender = peerName,
+                applied = applied,
+                total = #pkt.records,
+                bytes = #text,
+                enc = "BNet",
+            }
+        end
+        local p = touchPeer(peerName, { enc = pkt.enc, addShared = applied })
+        if p then
+            p.bnetID = senderGameAccountID
+            p.via = "bnet"
+        end
+        AS:Fire("NET_FX", "rx", peerName, "BNET", applied > 0 and applied or #pkt.records)
+        if applied > 0 then
+            AS:LogFeed(string.format("BNet %s -> +%d items (%dB)", peerName, applied, #text), "rx")
+        end
+        AS:Fire("STATS_UPDATED")
+    end
+end
+
+AS:On("CHAT_MSG_ADDON", onAddonMessage)
+AS:On("BN_CHAT_MSG_ADDON", onBNAddonMessage)
+AS:On("CHAT_MSG_CHANNEL_NOTICE", onChannelNotice)
+AS:On("CHAT_MSG_CHANNEL_NOTICE_USER", onNoticeUser)
+
+AS:RegisterCallback("SETTINGS_CHANGED", function()
+    local curMode = mode()
+    if curMode == "auto" then
+        if not Transport.channelBlocked and not Transport.channelID then Transport:JoinChannel(false) end
+        if Transport.channelID then Transport:StartProbe() end
+        Transport:SendPresence(true)
+    elseif curMode == "bnet" then
+        Transport:LeaveChannel()
+        Transport:ScanBNetFriends(true)
+    elseif curMode == "guild" then
+        Transport:LeaveChannel()
+        Transport:SendPresence(true)
+    elseif curMode == "off" then
+        Transport:LeaveChannel()
+    end
+    AS:Fire("STATS_UPDATED")
+end)

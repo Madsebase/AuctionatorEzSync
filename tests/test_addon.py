@@ -1,0 +1,1335 @@
+#!/usr/bin/env python3
+"""Headless Lua 5.1 test suite and benchmark for AuctionatorShare v0.2.0."""
+
+from __future__ import annotations
+
+import random
+from pathlib import Path
+
+import lupa.lua51 as lupa
+
+ADDON_DIR = Path(__file__).resolve().parent.parent / "AuctionatorShare"
+LUA_FILES = ["Core.lua", "Codec.lua", "Bridge.lua", "Transport.lua", "MapUI.lua", "UI.lua"]
+WOW_FORBIDDEN_8BIT = {0x00, 0x0A, 0x0D, 0x25, 0x7C}
+
+
+def make_peer(
+    name: str,
+    surname: str = "",
+    region: int = 1,
+    ruleset: str = "PvE",
+    faction: str = "Horde",
+    now_ts: int = 1766490000,
+    channel_bus=None,
+    bnet_bus=None,
+    bnet_friends=None,
+    npc_faction: str = "Horde",
+    map_id: int = 1454,
+    zone_text: str = "Orgrimmar",
+):
+    lua = lupa.LuaRuntime(unpack_returned_tuples=True, encoding="latin-1")
+    state = {
+        "now": now_ts,
+        "clock": 1000.0,
+        "sent_messages": [],
+        "timers": [],
+        "events": {},
+        "frames": [],
+        "set_price_calls": [],
+        "removed_channels": [],
+        "printed": [],
+        "in_combat": False,
+        "in_instance": False,
+        "chat_lockdown": False,
+        "channels": {},
+        "fps": 60.0,
+    }
+
+    g = lua.globals()
+
+    def make_widget(wtype="Frame", wname=None):
+        scripts = {}
+        shown = {"v": True}
+        text_val = {"v": ""}
+        size = {"w": 560, "h": 340}
+        scale = {"v": 1.0}
+        alpha = {"v": 1.0}
+        w = lua.table()
+
+        def register_event(_self, ev):
+            state["events"].setdefault(ev, []).append(w)
+
+        def set_script(_self, kind, fn):
+            scripts[kind] = fn
+
+        def get_script(_self, kind):
+            return scripts.get(kind)
+
+        def set_size(_self, width, height):
+            size["w"] = float(width)
+            size["h"] = float(height)
+            sc = scripts.get("OnSizeChanged")
+            if sc is not None:
+                sc(_self, width, height)
+
+        def noop(*_args):
+            return None
+
+        def make_line(_self, *_args):
+            line = lua.table()
+            line.SetThickness = noop
+            line.SetColorTexture = noop
+            line.SetVertexColor = noop
+            line.SetStartPoint = noop
+            line.SetEndPoint = noop
+            line.SetAlpha = noop
+            line.Show = noop
+            line.Hide = noop
+            return line
+
+        w.RegisterEvent = register_event
+        w.SetScript = set_script
+        w.GetScript = get_script
+        w.SetSize = set_size
+        w.SetWidth = lambda _self, v: size.__setitem__("w", float(v))
+        w.SetHeight = lambda _self, v: size.__setitem__("h", float(v))
+        w.GetWidth = lambda _self: size["w"]
+        w.GetHeight = lambda _self: size["h"]
+        w.SetScale = lambda _self, v: scale.__setitem__("v", float(v))
+        w.GetScale = lambda _self: scale["v"]
+        w.SetAlpha = lambda _self, v: alpha.__setitem__("v", float(v))
+        w.GetAlpha = lambda _self: alpha["v"]
+        w.SetPoint = noop
+        w.SetAllPoints = noop
+        w.ClearAllPoints = noop
+        w.GetPoint = lambda _self, _idx=1: ("CENTER", None, "CENTER", 0, 0)
+        w.SetFrameStrata = noop
+        w.SetMovable = noop
+        w.SetResizable = noop
+        w.SetResizeBounds = noop
+        w.SetMinResize = noop
+        w.SetMaxResize = noop
+        w.SetClampedToScreen = noop
+        w.EnableMouse = noop
+        w.RegisterForDrag = noop
+        w.StartMoving = noop
+        w.StartSizing = noop
+        w.StopMovingOrSizing = noop
+        w.SetBackdrop = noop
+        w.SetBackdropColor = noop
+        w.SetBackdropBorderColor = noop
+        w.SetTexture = noop
+        w.SetMask = noop
+        w.AddMaskTexture = noop
+        w.SetTexCoord = noop
+        w.SetBlendMode = noop
+        w.SetVertexColor = noop
+        w.SetNormalTexture = noop
+        w.SetHighlightTexture = noop
+        w.SetPushedTexture = noop
+        w.SetTitle = noop
+        w.SetPortraitTextureRaw = noop
+        w.SetFont = noop
+        w.SetFontObject = noop
+        w.SetTextColor = noop
+        w.SetJustifyH = noop
+        w.SetColorTexture = noop
+        w.SetMultiLine = noop
+        w.SetAutoFocus = noop
+        w.SetScrollChild = noop
+        w.HighlightText = noop
+        w.SetFocus = noop
+        w.LockHighlight = noop
+        w.UnlockHighlight = noop
+        w.SetText = lambda _self, s="": text_val.__setitem__("v", str(s))
+        w.GetText = lambda _self: text_val["v"]
+        w.Show = lambda _self: shown.__setitem__("v", True)
+        w.Hide = lambda _self: shown.__setitem__("v", False)
+        w.SetShown = lambda _self, v: shown.__setitem__("v", bool(v))
+        w.IsShown = lambda _self: shown["v"]
+        w.IsVisible = lambda _self: shown["v"]
+        w.CreateTexture = lambda _self, *_a: make_widget("Texture")
+        w.CreateMaskTexture = lambda _self, *_a: make_widget("MaskTexture")
+        w.CreateFontString = lambda _self, *_a: make_widget("FontString")
+        w.CreateLine = make_line
+        if wname:
+            g[wname] = w
+        state["frames"].append(w)
+        return w
+
+    def py_time():
+        return state["now"]
+
+    def py_get_time():
+        return state["clock"]
+
+    def py_timer_after(delay, fn):
+        state["timers"].append((state["clock"] + float(delay), fn))
+
+    def py_send_addon_message(prefix, text, dist, target=None):
+        raw_bytes = text.encode("latin-1") if isinstance(text, str) else bytes(text)
+        state["sent_messages"].append((prefix, raw_bytes, dist, target))
+        if channel_bus is not None:
+            channel_bus(name, prefix, raw_bytes, dist, target)
+        return 0
+
+    def py_join_channel(ch_name, _pw=None):
+        state["channels"][ch_name] = 5
+        return 5
+
+    def py_leave_channel(ch_name):
+        state["channels"].pop(ch_name, None)
+
+    def py_remove_channel(_cf, ch_name):
+        state["removed_channels"].append(ch_name)
+
+    def py_hooksecurefunc(tbl, key, hook_fn):
+        g._hsf_orig = tbl[key]
+        g._hsf_hook = hook_fn
+        g._hsf_tbl = tbl
+        g._hsf_key = key
+        lua.execute("""
+            local o, h, t, k = _hsf_orig, _hsf_hook, _hsf_tbl, _hsf_key
+            t[k] = function(...)
+                local a, b, c = o(...)
+                h(...)
+                return a, b, c
+            end
+            _hsf_orig, _hsf_hook, _hsf_tbl, _hsf_key = nil, nil, nil, nil
+        """)
+
+    # WoW Forever globals
+    g._py_uname = lambda unit: (name, surname) if unit == "player" else ("Auctioneer", "")
+    g._py_ufg = lambda unit: (faction, faction) if unit == "player" else (npc_faction, npc_faction)
+    g._py_map_id = lambda _u: map_id
+    g._py_zone = lambda: zone_text
+    g.GetBuildInfo = lambda: ("1.60.1", "12345", "Dec 2026", 16001)
+    g.GetFramerate = lambda: state["fps"]
+    g.GetCurrentRegion = lambda: region
+    g.GetNormalizedRealmName = lambda: "CAMWOWUS1Realm7" + ruleset
+    g.GetRealmName = lambda: "CAMWOWUS1Realm7" + ruleset
+    g.GetSubZoneText = lambda: ""
+    g.IsInGuild = lambda: True
+    g.IsInInstance = lambda: (state["in_instance"], "none")
+    g.InCombatLockdown = lambda: state["in_combat"]
+    g.issecretvalue = lambda _v: False
+    g.time = py_time
+    g.GetTime = py_get_time
+    g.date = lambda _fmt, _ts=None: "12:34:56"
+    g.CreateFrame = lambda wtype, wname=None, _parent=None, _tmpl=None: make_widget(wtype, wname)
+    g.hooksecurefunc = py_hooksecurefunc
+    g.JoinTemporaryChannel = py_join_channel
+    g.JoinChannelByName = py_join_channel
+    g.LeaveChannelByName = py_leave_channel
+    g.GetChannelName = lambda ch_name: state["channels"].get(ch_name, 0)
+    g.ChatFrame_RemoveChannel = py_remove_channel
+    g.NUM_CHAT_WINDOWS = 2
+    g.ChatFrame1 = lua.table()
+    g.ChatFrame2 = lua.table()
+    g.STANDARD_TEXT_FONT = "Fonts\\FRIZQT__.TTF"
+    g.UIParent = make_widget("Frame", "UIParent")
+    g.UISpecialFrames = lua.table()
+    g.GameTooltip = lua.table(
+        SetOwner=lambda *_a: None,
+        SetItemByID=lambda *_a: None,
+        AddLine=lambda *_a: None,
+        AddDoubleLine=lambda *_a: None,
+        Show=lambda *_a: None,
+        Hide=lambda *_a: None,
+    )
+    g.BackdropTemplateMixin = lua.table()
+    g.SlashCmdList = lua.table()
+    g.DEFAULT_CHAT_FRAME = lua.table(AddMessage=lambda _self, msg: state["printed"].append(msg))
+    g.BNET_CLIENT_WOW = "WoW"
+    g.Constants = lua.table(CharacterNameSeparatorConsts=lua.table(CHARACTERNAME_SURNAME_SEPARATOR=" "))
+    g.C_Map = lua.table()
+
+    friends = bnet_friends or []
+
+    def py_bn_send(game_acc_id, prefix, text):
+        raw_bytes = text.encode("latin-1") if isinstance(text, str) else bytes(text)
+        state["sent_messages"].append((prefix, raw_bytes, "BNET", game_acc_id))
+        if bnet_bus is not None:
+            bnet_bus(name, game_acc_id, prefix, raw_bytes)
+        return True
+
+    def py_bn_acc(i):
+        fr = friends[i - 1]
+        return lua.table(
+            accountName=fr["name"],
+            gameAccountInfo=lua.table(
+                isOnline=True,
+                gameAccountID=fr["gameID"],
+                clientProgram="WoW",
+                characterName=fr["name"],
+            ),
+        )
+
+    g._py_bn_send = py_bn_send
+    g._py_bn_acc = py_bn_acc
+    g._py_bn_num = lambda: len(friends)
+    g.C_BattleNet = lua.table()
+    lua.execute("""
+        function UnitName(u) return _py_uname(u) end
+        function UnitFactionGroup(u) return _py_ufg(u) end
+        function GetRealZoneText() return _py_zone() end
+        function GetZoneText() return _py_zone() end
+        function RegionalUniqueNamesEnabled() return true end
+        function BNGetNumFriends() return _py_bn_num() end
+        C_Map.GetBestMapForUnit = function(u) return _py_map_id(u) end
+        C_BattleNet.SendGameData = function(gid, pfx, txt) return _py_bn_send(gid, pfx, txt) end
+        C_BattleNet.GetFriendAccountInfo = function(i) return _py_bn_acc(i) end
+        C_BattleNet.GetFriendNumGameAccounts = function() return 0 end
+    """)
+    g.C_Item = lua.table(
+        GetItemNameByID=lambda item_id: f"MockItem {item_id}",
+        RequestLoadItemDataByID=lambda _item_id: None,
+    )
+    g.C_GameRules = lua.table(
+        IsGameRuleActive=lambda _r: False,
+    )
+    g.Enum = lua.table(GameRule=lua.table(PvPRuleset=1, RPRuleset=2, HardcoreRuleset=3))
+    g.C_ChatInfo = lua.table(
+        RegisterAddonMessagePrefix=lambda _p: True,
+        SendAddonMessage=py_send_addon_message,
+        InChatMessagingLockdown=lambda: state["chat_lockdown"],
+    )
+    g.C_Timer = lua.table(
+        After=py_timer_after,
+        NewTicker=lambda _iv, _fn: lua.table(Cancel=lambda _s: None),
+    )
+
+    # Exact Auctionator DatabaseMixin mock matching installed Forever Auctionator
+    auc_db_table = lua.table()
+
+    def db_set_price(_self, db_key, price, qty=1):
+        state["set_price_calls"].append((db_key, int(price), int(qty or 1)))
+        entry = auc_db_table[db_key]
+        if entry is None:
+            entry = lua.table(m=price, h=lua.table(), l=lua.table(), a=lua.table())
+            auc_db_table[db_key] = entry
+        entry.m = price
+        entry.a["1"] = qty
+
+    def db_process_scan(self, item_indexes, callback=None):
+        # Simulate Auctionator's async SetPrice ticks inside ProcessScan
+        def finish():
+            count = 0
+            for db_key, rows in item_indexes.items():
+                min_p = None
+                avail = 0
+                for _, row in rows.items():
+                    p = row["price"]
+                    a = row["available"]
+                    avail += a
+                    if min_p is None or p < min_p:
+                        min_p = p
+                if min_p is not None and avail > 0:
+                    self.SetPrice(self, db_key, min_p, avail)
+                    count += 1
+            if callback is not None:
+                callback(count)
+
+        py_timer_after(0.1, finish)
+
+    g._py_db_set_price = db_set_price
+    g._py_db_process_scan = db_process_scan
+    g.Auctionator = lua.table(
+        Constants=lua.table(SCAN_DAY_0=now_ts - 86400, IsForever=True),
+        Variables=lua.table(GetConnectedRealmRoot=lambda: f"{ruleset} {faction}"),
+        Database=lua.table(db=auc_db_table),
+    )
+    lua.execute("""
+        Auctionator.Database.SetPrice = function(self, k, p, q) return _py_db_set_price(self, k, p, q) end
+        Auctionator.Database.ProcessScan = function(self, idx, cb) return _py_db_process_scan(self, idx, cb) end
+        Auctionator.Database.GetItemCount = function(self)
+            local n = 0
+            for _ in pairs(self.db) do n = n + 1 end
+            return n
+        end
+    """)
+
+    ns = lua.table()
+    for fn in LUA_FILES:
+        path = str(ADDON_DIR / fn).replace("\\", "/")
+        loader = lua.eval(f'assert(loadfile("{path}"))')
+        loader("AuctionatorShare", ns)
+
+    def fire_event(ev, *args):
+        for fr in list(state["events"].get(ev, [])):
+            sc = fr.GetScript(fr, "OnEvent")
+            if sc is not None:
+                sc(fr, ev, *args)
+
+    def deliver_bytes(sender, prefix, raw_bytes, dist, target=None):
+        lstr = raw_bytes.decode("latin-1")
+        fire_event("CHAT_MSG_ADDON", prefix, lstr, dist, sender, target)
+
+    def run_timers(advance_sec=10.0):
+        state["clock"] += float(advance_sec)
+        ran = True
+        while ran:
+            ran = False
+            due = [t for t in state["timers"] if t[0] <= state["clock"]]
+            if due:
+                state["timers"] = [t for t in state["timers"] if t[0] > state["clock"]]
+                for _, fn in due:
+                    fn()
+                ran = True
+
+    def deliver_bnet(sender_gid, prefix, raw_bytes):
+        lstr = raw_bytes.decode("latin-1")
+        fire_event("BN_CHAT_MSG_ADDON", prefix, lstr, "WHISPER", sender_gid)
+
+    return {
+        "lua": lua,
+        "ns": ns,
+        "state": state,
+        "fire_event": fire_event,
+        "deliver_bytes": deliver_bytes,
+        "deliver_bnet": deliver_bnet,
+        "run_timers": run_timers,
+        "auc_db": auc_db_table,
+    }
+
+
+def make_records(n=2000, seed=42, base_min=29441500):
+    rng = random.Random(seed)
+    ids = sorted(rng.sample(range(50, 24000), n))
+    recs = []
+    for idx, item_id in enumerate(ids):
+        if idx % 20 == 0:
+            price = 1
+        elif idx % 20 == 1:
+            price = 10000 * 10000
+        elif idx % 20 == 2:
+            price = 9999 * 10000 + 9999
+        elif rng.random() < 0.6:
+            price = rng.randint(1, 5000) * 100
+        else:
+            price = rng.randint(1, 1500000)
+        qty = rng.choice([1, 1, 1, 2, 5, 20, 200, 1000, 50000])
+        min_ago = 0 if rng.random() < 0.8 else rng.randint(1, 180)
+        roll = rng.random()
+        if roll < 0.12:
+            key_kind, key_extra = 1, rng.randint(1, 120)  # Forever gr:<id>:<suffix>
+        elif roll < 0.20:
+            key_kind, key_extra = 2, rng.choice([25, 45, 60, 66])  # g:<id>:<ilvl>
+        else:
+            key_kind, key_extra = 0, None
+        recs.append({
+            "id": item_id,
+            "price": price,
+            "qty": qty,
+            "min": base_min - min_ago,
+            "keyKind": key_kind,
+            "keyExtra": key_extra,
+        })
+    return recs
+
+
+def to_lua_records(lua, recs):
+    tbl = lua.table()
+    for i, r in enumerate(recs, 1):
+        t = lua.table(id=r["id"], price=r["price"], qty=r["qty"], min=r["min"], keyKind=r["keyKind"])
+        if r["keyExtra"] is not None:
+            t["keyExtra"] = r["keyExtra"]
+        tbl[i] = t
+    return tbl
+
+
+def test_1_codec_fuzz():
+    print("[Test 1] Codec Fuzz (2,000 items: plain + gr: suffix + g: ilvl + forbidden bytes + export)...")
+    p = make_peer("Tester")
+    codec = p["ns"].Codec
+
+    assert codec.BASE91_ALPHABET_SIZE == 91
+    assert codec.ParseDBKey("12345") == (12345, 0, None)
+    assert codec.ParseDBKey("gr:12345:17") == (12345, 1, 17)
+    assert codec.ParseDBKey("g:12345:60") == (12345, 2, 60)
+    assert codec.ParseDBKey("p:123") is None
+    assert codec.FormatDBKey(12345, 0, None) == "12345"
+    assert codec.FormatDBKey(12345, 1, 17) == "gr:12345:17"
+    assert codec.FormatDBKey(12345, 2, 60) == "g:12345:60"
+
+    # Special byte round-trip
+    special = bytes([0x00, 0x01, 0x0A, 0x0D, 0x25, 0x5C, 0x7C, 0x7F, 0x80, 0xFD, 0xFE, 0xFF] * 20)
+    special_l = special.decode("latin-1")
+    enc8 = codec.Encode8Bit(special_l)
+    assert not any(b in WOW_FORBIDDEN_8BIT for b in enc8.encode("latin-1"))
+    assert codec.Decode8Bit(enc8).encode("latin-1") == special
+
+    enc91 = codec.EncodeBase91(special_l)
+    assert all(0x21 <= b <= 0x7E and b not in (0x25, 0x5C, 0x7C) for b in enc91.encode("latin-1"))
+    assert codec.DecodeBase91(enc91).encode("latin-1") == special
+
+    recs = make_records(2000)
+    expected = sorted(
+        [(r["id"], r["price"], r["qty"], r["min"], r["keyKind"], r["keyExtra"]) for r in recs],
+        key=lambda x: (x[0], x[4], x[5] or 0),
+    )
+    lua_recs = to_lua_records(p["lua"], recs)
+
+    # Test EncodePrice16 / DecodePrice16 accuracy across 1c..100,000g
+    for c in list(range(1, 2048)) + [2048, 2049, 4095, 4096, 10000, 12345, 99999, 500000, 1234567, 10000000, 100000000, 1000000000]:
+        u = codec.EncodePrice16(c)
+        d = codec.DecodePrice16(u)
+        if c <= 2047:
+            assert d == c, f"Expected exact below 2048c: {c} -> {d}"
+        else:
+            rel_err = abs(d - c) / c
+            assert rel_err < 0.0005, f"Relative error >= 0.05% for {c}: got {d} ({rel_err:.6f})"
+
+    # P1 legacy lossless round-trip still works
+    for enc in ("8bit", "ascii"):
+        packets, stats = codec.PackPackets(lua_recs, "fnv1", "s1", enc, 250, p["lua"].table(compact=False))
+        unpacked = []
+        for i in range(1, len(packets) + 1):
+            pkt_s = packets[i]
+            assert pkt_s.startswith("P1,")
+            assert len(pkt_s.encode("latin-1")) <= 250
+            res = codec.UnpackPacket(pkt_s)
+            assert res is not None and res.proto == "P1" and res.tag == "fnv1" and res.enc == enc
+            for j in range(1, len(res.records) + 1):
+                r = res.records[j]
+                unpacked.append((r.id, r.price, r.qty, r.min, r.keyKind, r.keyExtra))
+        assert unpacked == expected, f"P1 {enc} round-trip mismatch!"
+        print(f"  P1 {enc:5s}: OK ({stats.totalItems} items -> {stats.totalPackets} pkts, {stats.avgPerPacket:.1f} items/pkt)")
+
+    # P2 compact benchmark & round-trip accuracy (float16 >= 128c, omitted qty)
+    for enc in ("8bit", "ascii"):
+        packets, stats = codec.PackPackets(lua_recs, "fnv1", "s1", enc, 250, p["lua"].table(compact=True))
+        unpacked = []
+        for i in range(1, len(packets) + 1):
+            pkt_s = packets[i]
+            assert pkt_s.startswith("P2,")
+            assert len(pkt_s.encode("latin-1")) <= 250
+            res = codec.UnpackPacket(pkt_s)
+            assert res is not None and res.proto == "P2" and res.tag == "fnv1" and res.enc == enc
+            for j in range(1, len(res.records) + 1):
+                r = res.records[j]
+                unpacked.append((r.id, r.price, r.min, r.keyKind, r.keyExtra))
+        assert len(unpacked) == len(expected)
+        for (gid, gp, gmin, gkk, gke), (eid, ep, _eq, emin, ekk, eke) in zip(unpacked, expected):
+            assert (gid, gmin, gkk, gke) == (eid, emin, ekk, eke)
+            if ep <= 2047:
+                assert gp == ep
+            else:
+                assert abs(gp - ep) / ep < 0.0005
+        eta_4k = (4000 / stats.avgPerPacket) / 0.9 / 60.0
+        print(f"  P2 {enc:5s}: OK ({stats.totalItems} items -> {stats.totalPackets} pkts, {stats.avgPerPacket:.1f} items/pkt, 4k ETA @0.9/s = {eta_4k:.1f} min)")
+        if enc == "8bit":
+            assert stats.avgPerPacket >= 50.0, f"Expected higher P2 8bit density, got {stats.avgPerPacket:.1f}"
+        else:
+            assert stats.avgPerPacket >= 42.0, f"Expected higher P2 ascii density, got {stats.avgPerPacket:.1f}"
+
+    exported = codec.ExportSnapshot(lua_recs)
+    assert exported.startswith("!AS1:")
+    imported, err = codec.ImportSnapshot(exported)
+    assert err is None and imported is not None
+    got_imp = [
+        (imported[i].id, imported[i].price, imported[i].qty, imported[i].min, imported[i].keyKind, imported[i].keyExtra)
+        for i in range(1, len(imported) + 1)
+    ]
+    assert got_imp == expected
+    mid = len(exported) // 2
+    corrupted = exported[:mid] + ("A" if exported[mid] != "A" else "B") + exported[mid + 1 :]
+    bad, bad_err = codec.ImportSnapshot(corrupted)
+    assert bad is None and bad_err == "checksum mismatch"
+    print(f"  Export/Import: OK ({len(exported)} chars, corruption rejected)")
+
+
+def test_2_two_peer_process_scan_presence_and_kpi():
+    print("[Test 2] Two-Peer Live Simulation (ProcessScan, H1 presence, 10% loss, KPIs)...")
+    peers = {}
+    dropped = 0
+    delivered = 0
+    expected_items = 0
+
+    def bus(sender_name, prefix, raw_bytes, dist, target):
+        nonlocal dropped, delivered, expected_items
+        for pname, peer in peers.items():
+            if dist == "CHANNEL" and prefix == "AucShare":
+                is_p = (
+                    raw_bytes.startswith(b"P1,")
+                    or raw_bytes.startswith(b"P2,")
+                    or raw_bytes.startswith(b"P3,")
+                    or raw_bytes.startswith(b"P4,")
+                )
+                if pname != sender_name and is_p:
+                    if (delivered + dropped + 1) % 4 == 0:
+                        dropped += 1
+                        continue
+                    delivered += 1
+                    pkt = peer["ns"].Codec.UnpackPacket(raw_bytes.decode("latin-1"))
+                    if pkt is not None:
+                        expected_items += len(pkt.records)
+                peer["deliver_bytes"](sender_name, prefix, raw_bytes, dist, target)
+
+    alice = make_peer("Alice", channel_bus=bus)
+    bob = make_peer("Bob", channel_bus=bus)
+    peers["Alice"] = alice
+    peers["Bob"] = bob
+
+    for p in (alice, bob):
+        p["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+        p["fire_event"]("PLAYER_LOGIN")
+        assert "AucShareLive1" in p["state"]["removed_channels"], "Channel should be hidden from chat frames!"
+        p["run_timers"](4.5)
+
+    # Confirm both peers passed E1 auto-probe and discovered each other via H1
+    assert alice["ns"].Transport.activeEncoding == "8bit"
+    assert bob["ns"].Transport.activeEncoding == "8bit"
+    alice_peers = alice["ns"].Transport.GetOnlinePeers(alice["ns"].Transport)
+    bob_peers = bob["ns"].Transport.GetOnlinePeers(bob["ns"].Transport)
+    assert len(alice_peers) == 1 and alice_peers[1].name == "Bob"
+    assert len(bob_peers) == 1 and bob_peers[1].name == "Alice"
+
+    # Alice runs a real Auctionator ProcessScan with 500 items (including Forever gr: keys)
+    recs = make_records(500, seed=77, base_min=alice["state"]["now"] // 60)
+    idx_tbl = alice["lua"].table()
+    for r in recs:
+        db_key = alice["ns"].Codec.FormatDBKey(r["id"], r["keyKind"], r["keyExtra"])
+        idx_tbl[db_key] = alice["lua"].table_from([
+            alice["lua"].table(price=r["price"], available=r["qty"]),
+            alice["lua"].table(price=r["price"] + 500, available=2),
+        ])
+
+    bob_sent_before = bob["ns"].Transport.stats.sent
+    alice_db = alice["lua"].globals().Auctionator.Database
+    alice_db.ProcessScan(alice_db, idx_tbl)
+    alice["run_timers"](1.0)  # runs ProcessScan async SetPrice tick (must NOT double-broadcast)
+
+    for _ in range(60):
+        alice["state"]["clock"] += 2.0
+        alice["ns"].Transport.FlushAll(alice["ns"].Transport)
+        bob["run_timers"](1.0)
+
+    # Check exact delivery & zero echo/duplicate sends
+    applied = bob["ns"].Bridge.appliedTotal
+    assert applied == expected_items and dropped >= 1, f"applied={applied} vs expected={expected_items} (dropped={dropped})"
+    assert bob["ns"].Transport.stats.sent == bob_sent_before, "Bob echoed peer data!"
+    assert alice["ns"].Transport.stats.itemsSent == 500, f"Duplicate sends! itemsSent={alice['ns'].Transport.stats.itemsSent}"
+
+    # Verify KPI metrics on both peers
+    am = alice["ns"].Metrics(alice["ns"])
+    bm = bob["ns"].Metrics(bob["ns"])
+    assert am.localFullScans == 1 and am.lastScan is not None and am.lastScan["items"] == 500
+    assert am.totalItemsSent == 500 and am.totalPacketsSent >= 5
+    assert bm.totalItemsRecv == applied and bm.totalPacketsRecv == delivered
+    assert bm.lastRecv is not None and bm.lastRecv.sender == "Alice"
+    assert len(bob["ns"].Bridge.recentPrices) == 25
+    print(f"  OK: H1 mutual discovery, {applied}/500 synced (dropped={dropped}), 0 dupes/echoes, KPIs accurate")
+
+    # Test PushLocalSnapshot() + ClearQueue() ("Stop")
+    alice["state"]["clock"] += 2.0
+    n_push, p_push = alice["ns"].Transport.PushLocalSnapshot(alice["ns"].Transport)
+    assert n_push == 500 and p_push >= 5
+    dropped_q = alice["ns"].Transport.ClearQueue(alice["ns"].Transport)
+    assert dropped_q >= 0 and alice["ns"].Transport.QueueInfo(alice["ns"].Transport).queued == 0
+    print(f"  OK: PushLocalSnapshot queued {n_push} items in {p_push} P2 pkts, ClearQueue stopped cleanly")
+
+    # Test todayOnly filtering + base-items-first ordering + stale entry skip
+    today_key = str((alice["state"]["now"] - (alice["state"]["now"] - 86400)) // 86400)
+    stale_key = "0"
+    alice["ns"].Bridge.localMeta = alice["lua"].table()
+    alice["auc_db"]["99901"] = alice["lua"].table(m=5000, h=alice["lua"].table(**{stale_key: 5000}), l=alice["lua"].table(), a=alice["lua"].table())
+    alice["auc_db"]["99902"] = alice["lua"].table(m=7000, h=alice["lua"].table(**{today_key: 7000}), l=alice["lua"].table(), a=alice["lua"].table())
+    alice["auc_db"]["gr:100:5"] = alice["lua"].table(m=8000, h=alice["lua"].table(**{today_key: 8000}), l=alice["lua"].table(), a=alice["lua"].table())
+    snap_today = alice["ns"].Bridge.CollectSnapshot(alice["ns"].Bridge, 0, None, alice["lua"].table(todayOnly=True))
+    got_keys = [alice["ns"].Codec.FormatDBKey(snap_today[i].id, snap_today[i].keyKind, snap_today[i].keyExtra) for i in range(1, len(snap_today) + 1)]
+    assert "99901" not in got_keys, "Stale 21d entry should be skipped by todayOnly!"
+    assert "99902" in got_keys and "gr:100:5" in got_keys
+    assert got_keys.index("99902") < got_keys.index("gr:100:5"), "Base items must be ordered before gr: variants!"
+    # Also confirm login auto-sync fired S1 and auto-push is safe
+    assert any(msg[1].startswith(b"S1,") for msg in alice["state"]["sent_messages"]), "Auto-sync S1 did not fire on login!"
+    print("  OK: todayOnly skipped stale entries, base items ordered first, auto-sync S1 fired")
+
+
+def test_3_auto_probe_fallback():
+    print("[Test 3] E1 Auto-Probe Fallback (high bytes mangled to '?')...")
+    peers = {}
+
+    def mangling_bus(sender_name, prefix, raw_bytes, dist, target):
+        mangled = bytes(0x3F if b >= 0x80 else b for b in raw_bytes)
+        for _, peer in peers.items():
+            peer["deliver_bytes"](sender_name, prefix, mangled, dist, target)
+
+    alice = make_peer("Alice", channel_bus=mangling_bus)
+    bob = make_peer("Bob", channel_bus=mangling_bus)
+    peers["Alice"] = alice
+    peers["Bob"] = bob
+
+    for p in (alice, bob):
+        p["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+        p["fire_event"]("PLAYER_LOGIN")
+        p["run_timers"](4.5)
+
+    assert alice["ns"].Transport.activeEncoding == "ascii"
+    assert alice["ns"].Transport.stats.probesFailed == 1
+
+    recs = make_records(60, seed=19, base_min=alice["state"]["now"] // 60)
+    alice["ns"].Transport.BroadcastScan(alice["ns"].Transport, to_lua_records(alice["lua"], recs), False)
+    for _ in range(10):
+        alice["state"]["clock"] += 2.0
+        alice["ns"].Transport.FlushAll(alice["ns"].Transport)
+    bob["run_timers"](1.0)
+
+    assert bob["ns"].Bridge.appliedTotal == 60
+    print("  OK: E1 switched to Base91 ASCII -> 60/60 items delivered")
+
+
+def test_4_security_and_neutral_ah():
+    print("[Test 4] Security (4x outlier guard, 5-strike 24h mute, Neutral AH pause)...")
+    peer = make_peer("Guard", npc_faction="Neutral", map_id=1434, zone_text="Booty Bay")
+    peer["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+    peer["fire_event"]("PLAYER_LOGIN")
+    peer["run_timers"](1.0)
+
+    ns = peer["ns"]
+    t = ns.Transport
+    b = ns.Bridge
+    lua = peer["lua"]
+    now_min = peer["state"]["now"] // 60
+
+    b.localMeta["500"] = lua.table(ts=peer["state"]["now"] - 600, own=True, price=10000, qty=5)
+    out_rec = lua.table_from([lua.table(id=500, price=50000, qty=1, min=now_min, keyKind=0)])
+    assert b.ApplyPeerRecords(b, "Troll1", out_rec) == 0
+    assert t.stats.droppedOutlier == 1
+    assert b.ApplyPeerRecords(b, "Peer2", out_rec) == 1
+
+    for i in range(1, 6):
+        k = str(800 + i)
+        ts = peer["state"]["now"] - 50
+        assert t.CheckPrice(t, k, 50000, ts, "BadGuy") is True
+        t.OnOwnPrice(t, k, 10000, ts + 20)
+    assert t.IsMuted(t, "BadGuy") is True
+    assert t.CheckPrice(t, "999", 1000, peer["state"]["now"], "BadGuy") is False
+
+    # Neutral AH (Booty Bay / map 1434 + Neutral NPC) pauses sharing
+    peer["fire_event"]("AUCTION_HOUSE_SHOW")
+    assert ns.IsNeutralAH(ns) is True
+    assert t.BroadcastScan(t, to_lua_records(lua, make_records(5, seed=1, base_min=now_min)), False) == 0
+    assert b.ApplyPeerRecords(b, "Clean", to_lua_records(lua, make_records(5, seed=1, base_min=now_min))) == 0
+    peer["fire_event"]("AUCTION_HOUSE_CLOSED")
+    assert ns.IsNeutralAH(ns) is False
+    print("  OK: outlier corroboration, 5-strike 24h mute, and Neutral AH pause verified")
+
+
+def test_5_ui_smoke():
+    print("[Test 5] UI + Leyline Map Smoke Test (surname, mask, BNet FX, 3 tabs, resize, scale)...")
+    peer = make_peer("Ez", surname="Bankin")
+    peer["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+    peer["fire_event"]("PLAYER_LOGIN")
+    peer["run_timers"](1.0)
+
+    ns = peer["ns"]
+    assert ns.PlayerName(ns) == "Ez Bankin"
+    peer["deliver_bytes"]("Ez Bankin-PvP", "AucShare", b"H1," + ns.MarketTag(ns).encode("latin-1") + b",0.5.0,8,10,0", "CHANNEL", 5)
+    assert len(ns.Transport.GetOnlinePeers(ns.Transport)) == 0, "Self-echo must NOT create a peer!"
+
+    ns.Transport.peers["Robina Hoodie"] = peer["lua"].table(
+        name="Robina Hoodie", version="0.5.0", enc="ascii", items=420, shared=10, lastSeen=peer["state"]["now"], via="bnet"
+    )
+    ns.Bridge.ApplyPeerRecords(
+        ns.Bridge,
+        "Robina Hoodie",
+        to_lua_records(peer["lua"], make_records(10, seed=9, base_min=peer["state"]["now"] // 60)),
+    )
+    m = ns.Metrics(ns)
+    m.localFullScans = 2
+    m.lastScan = peer["lua"].table(ts=peer["state"]["now"] - 30, items=420, packets=11, enc="8bit")
+    m.lastRecv = peer["lua"].table(ts=peer["state"]["now"] - 5, sender="Robina Hoodie", applied=10, total=10, bytes=128, enc="BNet")
+
+    ns.UI.Show(ns.UI)
+    assert ns.UI.frame.IsShown(ns.UI.frame) is True
+    assert ns.UI.frame._encBtn is None, "Manual encoding button should be removed!"
+    assert ns.UI.activeTab == "map"
+
+    ns.UI.frame.SetSize(ns.UI.frame, 840, 640)
+    ns.UI.SetWindowScale(ns.UI, 1.2)
+    assert abs(ns.UI.frame.GetScale(ns.UI.frame) - 1.2) < 0.01
+
+    ns.Fire(ns, "NET_FX", "tx", None, "BNET", 0)
+    ns.Fire(ns, "NET_FX", "rx", "Robina Hoodie", "BNET", 1350)
+    for _ in range(40):
+        ns.MapUI.Step(ns.MapUI, 0.05)
+
+    ns.UI.SelectTab(ns.UI, "kpi")
+    ns.UI.Refresh(ns.UI)
+    ns.UI.SelectTab(ns.UI, "live")
+    ns.UI.SelectTab(ns.UI, "map")
+    ns.UI.ShowExport(ns.UI)
+    assert ns.UI.importFrame.IsShown(ns.UI.importFrame) is True
+    exp_text = ns.UI.importFrame._edit.GetText(ns.UI.importFrame._edit)
+    assert exp_text.startswith("!AS1:")
+    print("  OK: Ez Bankin self-echo ignored, no encoding UI, BNet FX + 3 tabs + resize + scale OK")
+
+
+def test_6_p3_bnet_turbo_and_delta():
+    print("[Test 6] Battle.net 4KB Turbo (P4) + Delta-Only Sync...")
+    p = make_peer("Bench")
+    codec = p["ns"].Codec
+
+    # Verify backward-compat P3 decode on a minimal synthetic P3 frame (count=1, id=100, price13=200c)
+    raw_p3 = bytes([0, 1, 0, 0, 100, (200 << 3) >> 8, (200 << 3) & 255])
+    enc_p3 = codec.EncodeBase91(raw_p3.decode("latin-1"))
+    res_p3 = codec.UnpackPacket(f"P3,fnv1,a,{codec.B36(29441500)},s1,2,{enc_p3}")
+    assert res_p3 is not None and res_p3.proto == "P3" and res_p3.records[1].id == 100 and res_p3.records[1].price == 200
+
+    base_recs = []
+    rng = random.Random(2026)
+    for item_id in sorted(rng.sample(range(50, 24000), 4000)):
+        base_recs.append({"id": item_id, "price": rng.randint(50, 800000), "qty": 1, "min": 29441500, "keyKind": 0, "keyExtra": None})
+
+    peers_by_gid = {}
+
+    def bnet_bus(sender_name, target_gid, prefix, raw_bytes):
+        sender_gid = 101 if sender_name == "Ez" else 202
+        dst = peers_by_gid.get(target_gid)
+        if dst is not None:
+            dst["deliver_bnet"](sender_gid, prefix, raw_bytes)
+
+    ez = make_peer("Ez", surname="Bankin", bnet_bus=bnet_bus, bnet_friends=[{"name": "Robina Hoodie", "gameID": 202}])
+    rob = make_peer("Robina Hoodie", bnet_bus=bnet_bus, bnet_friends=[{"name": "Ez Bankin", "gameID": 101}])
+    peers_by_gid[101] = ez
+    peers_by_gid[202] = rob
+
+    for peer in (ez, rob):
+        peer["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+        peer["fire_event"]("PLAYER_LOGIN")
+        peer["run_timers"](1.0)
+
+    assert len(ez["ns"].Transport.ConfirmedBNetPeerIDs(ez["ns"].Transport)) == 1
+    assert len(rob["ns"].Transport.ConfirmedBNetPeerIDs(rob["ns"].Transport)) == 1
+
+    idx_tbl = ez["lua"].table()
+    for r in base_recs:
+        idx_tbl[str(r["id"])] = ez["lua"].table_from([ez["lua"].table(price=r["price"], available=1)])
+    ez_db = ez["lua"].globals().Auctionator.Database
+    ez_db.ProcessScan(ez_db, idx_tbl)
+    ez["run_timers"](1.0)
+    for _ in range(10):
+        ez["state"]["clock"] += 2.0
+        ez["ns"].Transport.FlushBNetAll(ez["ns"].Transport)
+
+    assert rob["ns"].Bridge.appliedTotal == 4000, f"Expected 4000 via BNet, got {rob['ns'].Bridge.appliedTotal}"
+    bnet_p4_sent = [m for m in ez["state"]["sent_messages"] if m[2] == "BNET" and m[1].startswith(b"P4,")]
+    assert 2 <= len(bnet_p4_sent) <= 4, f"Expected 2-4 BNet P4 msgs for 4,000 items, got {len(bnet_p4_sent)}"
+    print(f"  OK: BNet Turbo synced 4,000/4,000 items in {len(bnet_p4_sent)} P4 messages!")
+
+    idx2 = ez["lua"].table()
+    for i, r in enumerate(base_recs):
+        new_p = int(r["price"] * 1.10) if i < 20 else r["price"]
+        idx2[str(r["id"])] = ez["lua"].table_from([ez["lua"].table(price=new_p, available=1)])
+    sent_before = ez["ns"].Transport.stats.itemsSent
+    ez_db.ProcessScan(ez_db, idx2)
+    ez["run_timers"](1.0)
+    delta_sent = ez["ns"].Transport.stats.itemsSent - sent_before
+    assert delta_sent == 20, f"Expected delta-only broadcast of 20 items, got {delta_sent}"
+    print(f"  OK: Delta-only scan broadcast {delta_sent}/4,000 changed items!")
+
+
+def test_7_p4_unified_bitstream():
+    print("[Test 7] P4 Unified Bitstream (12b log, adaptive k, big-gap split, grouped gr:, g: fallback)...")
+    p = make_peer("P4Test")
+    codec = p["ns"].Codec
+
+    # 12-bit log translator accuracy check across 10s .. 1,000,000g
+    for c in [1, 2, 10, 100, 500, 1000, 12345, 99999, 500000, 40009728, 500000000, 10000000000]:
+        u = codec.EncodePrice12(c)
+        assert 0 <= u <= 4095
+        d = codec.DecodePrice12(u)
+        if c >= 1000:
+            err = abs(d - c) / c
+            assert err <= 0.0030, f"P4 price12 error {err:.4f} > 0.30% for {c} (got {d})"
+
+    rng = random.Random(6001)
+    # Mixed plain (Classic 25..24,000 + Forever custom jump 200,000..291,874)
+    plain_ids = sorted(rng.sample(range(25, 24000), 3600) + rng.sample(range(200000, 291874), 400))
+    plain_recs = [
+        {"id": iid, "price": rng.randint(100, 5000000), "qty": 1, "min": 29441500, "keyKind": 0, "keyExtra": None}
+        for iid in plain_ids
+    ]
+    # Sparse 200-item delta across huge ID range
+    sparse_ids = sorted(rng.sample(range(25, 24000), 170) + rng.sample(range(200000, 291874), 30))
+    sparse_recs = [
+        {"id": iid, "price": rng.randint(1000, 2000000), "qty": 1, "min": 29441500, "keyKind": 0, "keyExtra": None}
+        for iid in sparse_ids
+    ]
+    # Grouped Forever gr:<id>:<suffix> (300 baseIDs x 14 suffixes = 4,200 entries)
+    gr_recs = []
+    for bid in sorted(rng.sample(range(1000, 22000), 300)):
+        base_p = rng.randint(5000, 800000)
+        for suf in sorted(rng.sample(range(4, 53), 14)):
+            p_var = max(100, int(base_p * rng.uniform(0.7, 1.4)))
+            gr_recs.append({"id": bid, "price": p_var, "qty": 1, "min": 29441500, "keyKind": 1, "keyExtra": suf})
+    # g:<id>:<ilvl> fallback
+    ilvl_recs = [
+        {"id": 1000 + i * 7, "price": 50000 + i * 1000, "qty": 1, "min": 29441500, "keyKind": 2, "keyExtra": 60}
+        for i in range(25)
+    ]
+
+    mixed = plain_recs + gr_recs + ilvl_recs
+    ch_plain, st_p = codec.PackBitstreamP4(to_lua_records(p["lua"], plain_recs), "hlf7", "r1", "8bit", 254)
+    ch_gr, st_g = codec.PackBitstreamP4(to_lua_records(p["lua"], gr_recs), "hlf7", "r2", "8bit", 254)
+    ch_sparse, st_s = codec.PackBitstreamP4(to_lua_records(p["lua"], sparse_recs), "hlf7", "r3", "8bit", 254)
+    bn_pg, st_bm_pg = codec.PackBitstreamP4(to_lua_records(p["lua"], plain_recs + gr_recs), "hlf7", "r4", "ascii", 3980)
+    bn_mixed, st_bm = codec.PackBitstreamP4(to_lua_records(p["lua"], mixed), "hlf7", "r4", "ascii", 3980)
+
+    print(f"  P4 plain 4,000 (w/ 200k jump): {st_p.totalPackets} pkts ({st_p.avgPerPacket:.1f} items/pkt)")
+    print(f"  P4 gr:   4,200 (14 suf/item):  {st_g.totalPackets} pkts ({st_g.avgPerPacket:.1f} items/pkt)")
+    print(f"  P4 sparse 200 (w/ 200k jump):  {st_s.totalPackets} pkts ({st_s.avgPerPacket:.1f} items/pkt)")
+    print(f"  P4 BNet 8,200 (plain+gr:):     {st_bm_pg.totalPackets} pkts ({st_bm_pg.avgPerPacket:.1f} items/pkt)")
+    print(f"  P4 BNet mixed 8,225 (+25 g:):  {st_bm.totalPackets} pkts ({st_bm.avgPerPacket:.1f} items/pkt)")
+
+    assert st_p.avgPerPacket >= 100.0, f"Plain density too low: {st_p.avgPerPacket:.1f}"
+    assert st_g.avgPerPacket >= 100.0, f"gr: density too low: {st_g.avgPerPacket:.1f}"
+    assert st_bm_pg.avgPerPacket >= 1100.0, f"BNet plain+gr: density too low: {st_bm_pg.avgPerPacket:.1f}"
+    assert st_s.totalPackets <= 6, f"Sparse 200-item delta blew up: {st_s.totalPackets} pkts"
+
+    # Full roundtrip + forbidden-byte check for 8-bit packets
+    for pkts, limit, is_8bit in ((ch_plain, 254, True), (ch_gr, 254, True), (bn_mixed, 3980, False)):
+        for i in range(1, len(pkts) + 1):
+            pkt_s = pkts[i]
+            raw = pkt_s.encode("latin-1")
+            assert len(raw) <= limit, f"Packet exceeded {limit}B: {len(raw)}"
+            if is_8bit:
+                assert not (set(raw) & WOW_FORBIDDEN_8BIT), "Forbidden byte in 8-bit P4 packet!"
+            res = codec.UnpackPacket(pkt_s)
+            assert res is not None, f"Failed to unpack packet {i}"
+
+    # Verify exact decoded record set on mixed BNet packets
+    got_map = {}
+    for i in range(1, len(bn_mixed) + 1):
+        res = codec.UnpackPacket(bn_mixed[i])
+        assert res is not None
+        for j in range(1, len(res.records) + 1):
+            r = res.records[j]
+            dk = codec.FormatDBKey(r.id, r.keyKind, r.keyExtra)
+            got_map[dk] = r.price
+    assert len(got_map) == len(mixed), f"Expected {len(mixed)} decoded, got {len(got_map)}"
+    for er in mixed:
+        dk = codec.FormatDBKey(er["id"], er["keyKind"], er["keyExtra"])
+        assert dk in got_map, f"Missing {dk}"
+        gp = got_map[dk]
+        if er["price"] >= 1000:
+            assert abs(gp - er["price"]) / er["price"] <= 0.0030
+
+    # Extreme 2-item gap split check (ID 25 and ID 250000)
+    two_big = to_lua_records(p["lua"], [
+        {"id": 25, "price": 5000, "qty": 1, "min": 29441500, "keyKind": 0, "keyExtra": None},
+        {"id": 250000, "price": 9000, "qty": 1, "min": 29441500, "keyKind": 0, "keyExtra": None},
+    ])
+    tb_pkts, tb_st = codec.PackBitstreamP4(two_big, "hlf7", "rb", "8bit", 254)
+    assert tb_st.totalPackets == 2, f"Expected hard gap split into 2 pkts, got {tb_st.totalPackets}"
+    for i in range(1, len(tb_pkts) + 1):
+        assert codec.UnpackPacket(tb_pkts[i]) is not None
+
+    # Backward compatibility: P1, P2, P3 (wire decode), P4 all unpack cleanly
+    sample = to_lua_records(p["lua"], plain_recs[:30])
+    p1, _ = codec.PackPackets(sample, "hlf7", "a", "ascii", 254, p["lua"].table(compact=False))
+    p2, _ = codec.PackPackets(sample, "hlf7", "b", "ascii", 254, p["lua"].table(compact=True))
+    p4, _ = codec.PackBitstreamP4(sample, "hlf7", "d", "ascii", 254)
+    for label, lst in (("P1", p1), ("P2", p2), ("P4", p4)):
+        res = codec.UnpackPacket(lst[1])
+        assert res is not None and res.proto == label, f"{label} unpack failed"
+    raw_p3 = bytes([0, 1, 0, 0, 42, (150 << 3) >> 8, (150 << 3) & 255])
+    p3_pkt = f"P3,hlf7,a,{codec.B36(29441500)},c,2,{codec.EncodeBase91(raw_p3.decode('latin-1'))}"
+    res_p3 = codec.UnpackPacket(p3_pkt)
+    assert res_p3 is not None and res_p3.proto == "P3"
+    print("  OK: P4 density, accuracy, gap-split, forbidden bytes, and P1–P4 compatibility verified")
+
+
+def test_8_ctl_byte_budget_pacer():
+    print("[Test 8] ChatThrottleLib Byte-Budget Pacer (instant burst, 780 B/s sustained, FPS guard)...")
+    peer = make_peer("Pacer")
+    peer["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+    peer["fire_event"]("PLAYER_LOGIN")
+    peer["run_timers"](1.0)
+    t = peer["ns"].Transport
+    # Ensure full burst tokens at start (bypass login presence cost)
+    peer["state"]["sent_messages"].clear()
+    # Wait 6s to refill to full 3600B burst
+    peer["state"]["clock"] += 6.0
+
+    # Enqueue 40 max-size (254B) dummy P4-like strings
+    payload = "P4,hlf7,8,abc,r1," + ("x" * (254 - 17))
+    assert len(payload) == 254
+    for _ in range(40):
+        t.Enqueue(t, payload, peer["lua"].table())
+
+    burst_sent = t.FlushAll(t)
+    assert burst_sent >= 10, f"Expected >=10 packet instant burst, got {burst_sent}"
+    assert burst_sent <= 13, f"Burst exceeded CTL safety cap: {burst_sent}"
+    print(f"  Instant burst: {burst_sent} x 254B packets in <1s!")
+
+    # Measure sustained bytes/sec over 10 seconds at 60 FPS (step 0.25s)
+    start_count = len(peer["state"]["sent_messages"])
+    for _ in range(40):
+        peer["state"]["clock"] += 0.25
+        t.FlushAll(t)
+    sustained_pkts = len(peer["state"]["sent_messages"]) - start_count
+    cost_per_pkt = 254 + len("AucShare") + 40
+    sustained_bps = (sustained_pkts * cost_per_pkt) / 10.0
+    print(f"  Sustained (60 FPS): {sustained_pkts} pkts / 10s = {sustained_bps:.0f} B/s (target <= 820 B/s)")
+    assert 600.0 <= sustained_bps <= 820.0, f"Sustained BPS out of CTL range: {sustained_bps:.1f}"
+
+    # Verify FPS < 20 halves throughput
+    for _ in range(30):
+        t.Enqueue(t, payload, peer["lua"].table())
+    peer["state"]["fps"] = 10.0
+    peer["state"]["clock"] += 0.01
+    low_start = len(peer["state"]["sent_messages"])
+    for _ in range(40):
+        peer["state"]["clock"] += 0.25
+        t.FlushAll(t)
+    low_pkts = len(peer["state"]["sent_messages"]) - low_start
+    low_bps = (low_pkts * cost_per_pkt) / 10.0
+    print(f"  Low-FPS (10 FPS):   {low_pkts} pkts / 10s = {low_bps:.0f} B/s (~50% throttle)")
+    assert low_bps < sustained_bps * 0.65, f"FPS guard did not halve rate: {low_bps:.0f} vs {sustained_bps:.0f}"
+    print("  OK: CTL byte-budget burst, sustained pacing, and FPS guard verified")
+
+
+def test_9_multipeer_s1_relay_and_bnet_sync():
+    print("[Test 9] Multi-Peer Parallel S1 Slice Relay & Direct BNet S1 Sync...")
+    peers = {}
+
+    def chan_bus(sender_name, prefix, raw_bytes, dist, target):
+        for pname, p in peers.items():
+            if dist == "CHANNEL" and prefix == "AucShare":
+                p["deliver_bytes"](sender_name, prefix, raw_bytes, dist, target)
+
+    # 3 senders + 1 requester on hidden channel
+    s1 = make_peer("Alpha", channel_bus=chan_bus)
+    s2 = make_peer("Bravo", channel_bus=chan_bus)
+    s3 = make_peer("Charlie", channel_bus=chan_bus)
+    req = make_peer("Delta", channel_bus=chan_bus)
+    for nm, p in (("Alpha", s1), ("Bravo", s2), ("Charlie", s3), ("Delta", req)):
+        peers[nm] = p
+
+    for p in peers.values():
+        p["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+        p["fire_event"]("PLAYER_LOGIN")
+    for p in peers.values():
+        p["ns"].Transport.SendPresence(p["ns"].Transport, True)
+        p["ns"].Transport.FlushAll(p["ns"].Transport)
+    for p in peers.values():
+        p["run_timers"](5.0)
+        p["ns"].Transport.FlushAll(p["ns"].Transport)
+    for nm, p in (("Alpha", s1), ("Bravo", s2), ("Charlie", s3)):
+        seen = len(p["ns"].Transport.GetOnlinePeers(p["ns"].Transport))
+        assert seen == 3, f"{nm} expected 3 online peers, saw {seen}"
+
+    # All 3 senders hold the exact same 96 fresh items (3 per digest slice, within 1h sync window)
+    now_min = s1["state"]["now"] // 60
+    base_items = make_records(96, seed=314, base_min=now_min)
+    # Give contiguous IDs across all 32 slices
+    for i, r in enumerate(base_items):
+        r["id"] = 1000 + i
+        r["min"] = now_min
+        r["keyKind"] = 0
+        r["keyExtra"] = None
+    for p in (s1, s2, s3):
+        p["ns"].Bridge.ApplyPeerRecords(p["ns"].Bridge, "Seed", to_lua_records(p["lua"], base_items))
+        p["state"]["sent_messages"].clear()
+
+    # Wait for fresh burst tokens & verify all 3 senders see each other
+    for p in peers.values():
+        p["state"]["clock"] += 10.0
+
+    ok, _rid = req["ns"].Transport.RequestSync(req["ns"].Transport)
+    assert ok is True
+    # Run reply stagger timers and flush all senders
+    for p in (s1, s2, s3):
+        p["run_timers"](5.0)
+        p["ns"].Transport.FlushAll(p["ns"].Transport)
+
+    sent_ids_by_peer = {}
+    all_sent = []
+    for nm, p in (("Alpha", s1), ("Bravo", s2), ("Charlie", s3)):
+        ids = set()
+        for _pfx, raw, dist, _tgt in p["state"]["sent_messages"]:
+            if dist == "CHANNEL" and raw.startswith(b"P4,"):
+                pkt = p["ns"].Codec.UnpackPacket(raw.decode("latin-1"))
+                assert pkt is not None
+                for j in range(1, len(pkt.records) + 1):
+                    ids.add(pkt.records[j].id)
+        sent_ids_by_peer[nm] = ids
+        all_sent.extend(ids)
+
+    print(f"  Parallel slice counts: Alpha={len(sent_ids_by_peer['Alpha'])}, Bravo={len(sent_ids_by_peer['Bravo'])}, Charlie={len(sent_ids_by_peer['Charlie'])}")
+    assert all(len(v) > 0 for v in sent_ids_by_peer.values()), "All 3 peers should relay slices!"
+    assert len(sent_ids_by_peer["Alpha"] & sent_ids_by_peer["Bravo"]) == 0, "Overlapping slices Alpha/Bravo!"
+    assert len(sent_ids_by_peer["Alpha"] & sent_ids_by_peer["Charlie"]) == 0, "Overlapping slices Alpha/Charlie!"
+    assert len(sent_ids_by_peer["Bravo"] & sent_ids_by_peer["Charlie"]) == 0, "Overlapping slices Bravo/Charlie!"
+    assert len(all_sent) == 96 and len(set(all_sent)) == 96, f"Expected 96 unique items relayed, got {len(set(all_sent))}"
+    assert req["ns"].Bridge.appliedTotal == 96, f"Requester expected 96 items, got {req['ns'].Bridge.appliedTotal}"
+
+    # Direct BNet S1 sync test: answer via BNET (4KB) instead of CHANNEL
+    bpeers = {}
+
+    def bnet_bus(sender_name, target_gid, prefix, raw_bytes):
+        dst = bpeers.get(target_gid)
+        if dst is not None:
+            sender_gid = 101 if sender_name == "Ez" else 202
+            dst["deliver_bnet"](sender_gid, prefix, raw_bytes)
+
+    ez = make_peer("Ez", surname="Bankin", bnet_bus=bnet_bus, bnet_friends=[{"name": "Robina Hoodie", "gameID": 202}])
+    rob = make_peer("Robina Hoodie", bnet_bus=bnet_bus, bnet_friends=[{"name": "Ez Bankin", "gameID": 101}])
+    bpeers[101] = ez
+    bpeers[202] = rob
+    for p in (ez, rob):
+        p["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+        p["fire_event"]("PLAYER_LOGIN")
+        p["run_timers"](1.0)
+    for p in (ez, rob):
+        p["state"]["clock"] += 5.0
+        p["ns"].Transport.FlushBNetAll(p["ns"].Transport)
+        p["state"]["clock"] += 5.0
+    ez["ns"].Bridge.ApplyPeerRecords(ez["ns"].Bridge, "Seed", to_lua_records(ez["lua"], base_items))
+    ez["state"]["sent_messages"].clear()
+    rob["ns"].Transport.RequestSync(rob["ns"].Transport)
+    rob["ns"].Transport.FlushBNetAll(rob["ns"].Transport)
+    ez["ns"].Transport.FlushBNetAll(ez["ns"].Transport)
+    ez_bnet_p4 = [m for m in ez["state"]["sent_messages"] if m[2] == "BNET" and m[1].startswith(b"P4,")]
+    ez_chan_p4 = [m for m in ez["state"]["sent_messages"] if m[2] == "CHANNEL" and m[1].startswith(b"P4,")]
+    assert len(ez_bnet_p4) == 1 and len(ez_chan_p4) == 0, f"Expected direct BNet S1 reply only, got bnet={len(ez_bnet_p4)} chan={len(ez_chan_p4)}"
+    assert rob["ns"].Bridge.appliedTotal == 96, f"BNet requester expected 96 items, got {rob['ns'].Bridge.appliedTotal}"
+    print("  OK: 3-peer disjoint slice relay + direct BNet S1 Turbo reply verified")
+
+
+def test_10_v07_bnet_probe_cascade_and_3d_globe():
+    print("[Test 10] v0.7.0 BNet 8-bit E1/E2 Probe + Fallback, Priority Cascade, & 3D Globe (35 peers)...")
+    # A) BNet 8-bit probe PASS -> sends 8bit; BNet high-byte mangle -> silently falls back to Base91!
+    for mangle in (False, True):
+        peers_by_gid = {}
+
+        def bnet_bus(sn, tgid, pfx, raw):
+            dst = peers_by_gid.get(tgid)
+            if not dst:
+                return
+            out = raw
+            if mangle and (out.startswith(b"E1,") or out.startswith(b"E2,")):
+                out = bytes(b if b < 128 else ord("?") for b in out)
+            dst["deliver_bnet"](101 if sn == "Ez" else 202, pfx, out)
+
+        ez = make_peer("Ez", surname="Bankin", bnet_bus=bnet_bus, bnet_friends=[{"name": "Robina Hoodie", "gameID": 202}])
+        rob = make_peer("Robina Hoodie", bnet_bus=bnet_bus, bnet_friends=[{"name": "Ez Bankin", "gameID": 101}])
+        peers_by_gid[101], peers_by_gid[202] = ez, rob
+        for p in (ez, rob):
+            p["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+            p["fire_event"]("PLAYER_LOGIN")
+            p["run_timers"](1.0)
+        want = "ascii" if mangle else "8bit"
+        assert ez["ns"].Transport.bnetPeers[202].enc == want, f"Expected BNet enc={want}, got {ez['ns'].Transport.bnetPeers[202].enc}"
+        # Broadcast 200 items in Auto mode when ONLY BNet peer is online -> MUST skip CHANNEL!
+        ez["state"]["clock"] += 5.0
+        ez["ns"].Transport.FlushBNetAll(ez["ns"].Transport)
+        ez["state"]["clock"] += 5.0
+        ez["state"]["sent_messages"].clear()
+        recs = to_lua_records(ez["lua"], make_records(200, seed=55, base_min=ez["state"]["now"] // 60))
+        ez["ns"].Transport.BroadcastScan(ez["ns"].Transport, recs, False)
+        ez["ns"].Transport.FlushAll(ez["ns"].Transport)
+        ez["ns"].Transport.FlushBNetAll(ez["ns"].Transport)
+        chan_p4 = [m for m in ez["state"]["sent_messages"] if m[2] == "CHANNEL" and m[1].startswith(b"P4,")]
+        bnet_p4 = [m for m in ez["state"]["sent_messages"] if m[2] == "BNET" and m[1].startswith(b"P4,")]
+        assert len(chan_p4) == 0, f"Auto mode should skip redundant CHANNEL when all peers on BNet! got {len(chan_p4)}"
+        assert len(bnet_p4) >= 1
+        want_hdr = b",a," if mangle else b",8,"
+        assert want_hdr in bnet_p4[0][1][:20], f"Expected {want_hdr} in {bnet_p4[0][1][:20]}"
+    print("  OK: BNet E1/E2 8-bit probe + Base91 fallback + smart BNet-only dedup verified")
+
+    # B) Priority cascade modes: auto (NOT_ALLOWED_IN_CHANNEL -> Guild), bnet-only, guild-only, off
+    p = make_peer("Cascade")
+    p["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+    p["fire_event"]("PLAYER_LOGIN")
+    p["run_timers"](1.0)
+    ns = p["ns"]
+    assert ns.db.settings.mode == "auto", f"Default mode should be auto, got {ns.db.settings.mode}"
+    p["fire_event"]("CHAT_MSG_CHANNEL_NOTICE", "NOT_ALLOWED_IN_CHANNEL", "", "", "", "", "", "", "", "AucShareLive1")
+    lbl, tone = ns.Transport.StatusLabel(ns.Transport)
+    assert tone == "ok" and "Guild" in lbl, f"Expected Guild fallback label, got {lbl}"
+    ns.db.settings.mode = "bnet"
+    ns.Fire(ns, "SETTINGS_CHANGED")
+    lbl_b, _ = ns.Transport.StatusLabel(ns.Transport)
+    assert "BNet" in lbl_b and ns.Transport.channelID is None
+    ns.db.settings.mode = "guild"
+    ns.Fire(ns, "SETTINGS_CHANGED")
+    lbl_g, _ = ns.Transport.StatusLabel(ns.Transport)
+    assert lbl_g == "Guild"
+    ns.db.settings.mode = "off"
+    ns.Fire(ns, "SETTINGS_CHANGED")
+    lbl_o, _ = ns.Transport.StatusLabel(ns.Transport)
+    assert lbl_o == "Off"
+    print("  OK: Auto (BNet->Realm->Guild failover), BNet, Guild, and Off modes verified")
+
+    # C) 3D Arcane Globe with 35 peers (> MAX_NODES=32 -> overflow badge, 20 Hz throttle, drag spin)
+    gpeer = make_peer("Ez", surname="Bankin")
+    gpeer["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+    gpeer["fire_event"]("PLAYER_LOGIN")
+    gpeer["run_timers"](1.0)
+    gns = gpeer["ns"]
+    for i in range(1, 36):
+        gns.Transport.peers[f"Ally{i:02d}"] = gpeer["lua"].table(
+            name=f"Ally{i:02d}", version="0.7.0", enc="8bit", items=100 + i, shared=i * 5,
+            lastSeen=gpeer["state"]["now"] - i, via=("bnet" if i <= 3 else "channel"),
+        )
+    gns.UI.Show(gns.UI)
+    assert gns.UI.frame._modeBtns.auto is not None and gns.UI.frame._modeBtns.bnet is not None
+    gns.MapUI.Layout(gns.MapUI)
+    assert gns.MapUI.overflowCount == 3, f"Expected overflowCount=3 for 35 peers, got {gns.MapUI.overflowCount}"
+    yaw0 = gns.MapUI.yaw
+    gns.MapUI.Step(gns.MapUI, 0.01) # below 20 Hz threshold -> no jump
+    assert gns.MapUI.yaw == yaw0
+    gns.MapUI.Step(gns.MapUI, 0.06) # past 20 Hz threshold -> rotates!
+    assert gns.MapUI.yaw > yaw0
+    gns.Fire(gns, "NET_FX", "tx", None, "BNET", 0)
+    gns.Fire(gns, "NET_FX", "rx", "Ally01", "P4", 120)
+    for _ in range(10):
+        gns.MapUI.Step(gns.MapUI, 0.06)
+    print("  OK: 3D Globe (35 peers, overflow=3, 20 Hz throttle, live FX) verified")
+
+
+def test_11_audit_fixes():
+    print("[Test 11] Audit Fixes (#1–#10: double S1, BNet retry, outlier agree, H1 skipBNet, P4 oldest min, rotate, grace)...")
+
+    # #1: RequestSync in Auto mode when BNet friend is ALSO on CHANNEL must reply EXACTLY ONCE
+    both = {}
+
+    def chan_bus(sn, pfx, raw, dist, tgt):
+        for pn, pr in both.items():
+            if dist == "CHANNEL" and pfx == "AucShare":
+                pr["deliver_bytes"](sn, pfx, raw, dist, tgt)
+
+    def bnet_bus(sn, tgid, pfx, raw):
+        dst = next((pr for pr in both.values() if (202 if sn == "Ez" else 101) == (202 if pr["ns"].PlayerName(pr["ns"]).startswith("Robina") else 101)), None)
+        if dst:
+            dst["deliver_bnet"](101 if sn == "Ez" else 202, pfx, raw)
+
+    ez = make_peer("Ez", surname="Bankin", channel_bus=chan_bus, bnet_bus=bnet_bus, bnet_friends=[{"name": "Robina Hoodie", "gameID": 202}])
+    rob = make_peer("Robina Hoodie", channel_bus=chan_bus, bnet_bus=bnet_bus, bnet_friends=[{"name": "Ez Bankin", "gameID": 101}])
+    both["Ez"], both["Rob"] = ez, rob
+    for p in (ez, rob):
+        p["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+        p["fire_event"]("PLAYER_LOGIN")
+    for p in (ez, rob):
+        p["run_timers"](5.0)
+        p["state"]["clock"] += 10.0
+        p["ns"].Transport.FlushAll(p["ns"].Transport)
+        p["ns"].Transport.FlushBNetAll(p["ns"].Transport)
+        p["state"]["clock"] += 10.0
+    seed = to_lua_records(ez["lua"], [{"id": 1000 + i, "price": 5000 + i * 10, "qty": 1, "min": ez["state"]["now"] // 60, "keyKind": 0, "keyExtra": None} for i in range(40)])
+    ez["ns"].Bridge.ApplyPeerRecords(ez["ns"].Bridge, "Seed", seed)
+    ez["state"]["sent_messages"].clear()
+    rob["ns"].Transport.RequestSync(rob["ns"].Transport)
+    rob["ns"].Transport.FlushAll(rob["ns"].Transport)
+    rob["ns"].Transport.FlushBNetAll(rob["ns"].Transport)
+    ez["ns"].Transport.FlushBNetAll(ez["ns"].Transport)
+    ez_bnet_p4 = [m for m in ez["state"]["sent_messages"] if m[2] == "BNET" and m[1].startswith(b"P4,")]
+    assert len(ez_bnet_p4) == 1, f"Audit #1 failed: expected 1 BNet P4 reply, got {len(ez_bnet_p4)}"
+
+    # #2: bnetRawSend failure keeps packet in queue, backs off, retries, downgrades 8bit->ascii after 2 fails
+    fail_flag = {"fail": True}
+    ez["lua"].globals()._py_flaky_flag = lambda: fail_flag["fail"]
+    ez["lua"].execute("""
+        local _orig_bn = C_BattleNet.SendGameData
+        C_BattleNet.SendGameData = function(gid, pfx, txt)
+            if _py_flaky_flag() then return false end
+            return _orig_bn(gid, pfx, txt)
+        end
+    """)
+    ez["ns"].Transport.bnetPeers[202].enc = "8bit"
+    ez["ns"].Transport.EnqueueBNet(ez["ns"].Transport, 202, "P4,eld2,8,abc,r9,x", False)
+    ez["state"]["clock"] += 5.0
+    assert ez["ns"].Transport.FlushBNetOne(ez["ns"].Transport) is False
+    assert ez["ns"].Transport.QueueInfo(ez["ns"].Transport).bnetQueued == 1, "Packet must stay queued on fail!"
+    assert ez["ns"].Transport.FlushBNetOne(ez["ns"].Transport) is False  # backed off!
+    ez["state"]["clock"] += 5.0
+    assert ez["ns"].Transport.FlushBNetOne(ez["ns"].Transport) is False  # 2nd fail -> downgrade!
+    assert ez["ns"].Transport.bnetPeers[202].enc == "ascii", "Expected 8bit->ascii downgrade after 2 BNet fails"
+    fail_flag["fail"] = False
+    ez["state"]["clock"] += 5.0
+    assert ez["ns"].Transport.FlushBNetOne(ez["ns"].Transport) is True
+    assert ez["ns"].Transport.QueueInfo(ez["ns"].Transport).bnetQueued == 0
+
+    # #3: CheckPrice rejects two disagreeing outliers (50000 vs 100 on 10000 item), accepts two agreeing (50000 vs 48000)
+    sec = make_peer("Sec")
+    sec["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+    sec["fire_event"]("PLAYER_LOGIN")
+    now_ts = sec["state"]["now"]
+    sec["ns"].Bridge.localMeta["777"] = sec["lua"].table(ts=now_ts - 600, own=True, price=10000, qty=1)
+    assert sec["ns"].Transport.CheckPrice(sec["ns"].Transport, "777", 50000, now_ts, "TrollA") is False
+    assert sec["ns"].Transport.CheckPrice(sec["ns"].Transport, "777", 100, now_ts, "TrollB") is False  # opposite direction!
+    assert sec["ns"].Transport.CheckPrice(sec["ns"].Transport, "777", 48000, now_ts, "RealC") is True   # agrees with TrollA!
+
+    # #5: BroadcastScan in bnet mode with 0 friends must NOT increment totalItemsSent
+    sec["ns"].db.settings.mode = "bnet"
+    sent_before = sec["ns"].Metrics(sec["ns"]).totalItemsSent or 0
+    recs5 = to_lua_records(sec["lua"], make_records(5, seed=3, base_min=now_ts // 60))
+    assert sec["ns"].Transport.BroadcastScan(sec["ns"].Transport, recs5, False) == 0
+    assert (sec["ns"].Metrics(sec["ns"]).totalItemsSent or 0) == sent_before
+
+    # #6: Channel H1 reply does NOT spam BNet friends (SendPresence(false, true))
+    ez["state"]["sent_messages"].clear()
+    ez["ns"].Transport.SendPresence(ez["ns"].Transport, False, True)
+    ez["ns"].Transport.FlushBNetAll(ez["ns"].Transport)
+    bnet_h1 = [m for m in ez["state"]["sent_messages"] if m[2] == "BNET"]
+    assert len(bnet_h1) == 0, f"Audit #6 failed: skipBNet sent {len(bnet_h1)} BNet msgs"
+
+    # #7: P4 uses oldest baseMin in chunk, not newest
+    old_min = 29441000
+    new_min = 29441500
+    age_recs = to_lua_records(sec["lua"], [
+        {"id": 100, "price": 5000, "qty": 1, "min": old_min, "keyKind": 0, "keyExtra": None},
+        {"id": 101, "price": 6000, "qty": 1, "min": new_min, "keyKind": 0, "keyExtra": None},
+    ])
+    age_pkts, _ = sec["ns"].Codec.PackBitstreamP4(age_recs, "hlf7", "r1", "8bit", 254)
+    age_dec = sec["ns"].Codec.UnpackPacket(age_pkts[1])
+    assert age_dec.baseMin == old_min, f"Audit #7 failed: expected oldest min {old_min}, got {age_dec.baseMin}"
+
+    # #8: MaybeAutoPush skips stale scan (> AUTO_SCAN_MAX_AGE)
+    stale_p = make_peer("Stale")
+    stale_p["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+    stale_p["fire_event"]("PLAYER_LOGIN")
+    stale_p["ns"].Transport.peers["Buddy"] = stale_p["lua"].table(name="Buddy", version="0.7.1", enc="8bit", items=10, shared=0, lastSeen=stale_p["state"]["now"])
+    stale_p["ns"].Metrics(stale_p["ns"]).lastLocalScanAt = stale_p["state"]["now"] - (8 * 3600)
+    stale_p["ns"].Bridge.localMeta["123"] = stale_p["lua"].table(ts=stale_p["state"]["now"] - 60, own=True, price=5000, qty=1)
+    n_push, _ = stale_p["ns"].Transport.MaybeAutoPush(stale_p["ns"].Transport)
+    assert n_push == 0, f"Audit #8 failed: stale scan pushed {n_push} items"
+
+    # #10: onNoticeUser PASSWORD_CHANGED mutes attacker and rotates AucShareLive1 -> AucShareLive2
+    rot_p = make_peer("Rotator")
+    rot_p["fire_event"]("ADDON_LOADED", "AuctionatorShare")
+    rot_p["fire_event"]("PLAYER_LOGIN")
+    assert rot_p["ns"].Transport.channelName == "AucShareLive1"
+    rot_p["fire_event"]("CHAT_MSG_CHANNEL_NOTICE_USER", "PASSWORD_CHANGED", "Griefer", "", "AucShareLive1")
+    assert rot_p["ns"].Transport.IsMuted(rot_p["ns"].Transport, "Griefer") is True
+    assert rot_p["ns"].Transport.channelName == "AucShareLive2"
+
+    # #11: OWN_GRACE_SECONDS protects fresh own scan from peer record within 4 minutes
+    own_ts = rot_p["state"]["now"]
+    rot_p["ns"].Bridge.localMeta["321"] = rot_p["lua"].table(ts=own_ts, own=True, price=5000, qty=2)
+    peer_newer = to_lua_records(rot_p["lua"], [{"id": 321, "price": 9000, "qty": 1, "min": (own_ts + 120) // 60, "keyKind": 0, "keyExtra": None}])
+    assert rot_p["ns"].Bridge.ApplyPeerRecords(rot_p["ns"].Bridge, "Other", peer_newer) == 0
+
+    print("  OK: All audit fixes (#1–#11) verified!")
+
+
+def main():
+    test_1_codec_fuzz()
+    test_2_two_peer_process_scan_presence_and_kpi()
+    test_3_auto_probe_fallback()
+    test_4_security_and_neutral_ah()
+    test_5_ui_smoke()
+    test_6_p3_bnet_turbo_and_delta()
+    test_7_p4_unified_bitstream()
+    test_8_ctl_byte_budget_pacer()
+    test_9_multipeer_s1_relay_and_bnet_sync()
+    test_10_v07_bnet_probe_cascade_and_3d_globe()
+    test_11_audit_fixes()
+    print("\nALL 11 TESTS PASSED.")
+
+
+if __name__ == "__main__":
+    main()

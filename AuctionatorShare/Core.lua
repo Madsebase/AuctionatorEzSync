@@ -1,0 +1,439 @@
+-- AuctionatorShare: core namespace, SavedVariables, event bus, feed, and Forever market key.
+local ADDON_NAME, AS = ...
+_G.AuctionatorShare = AS
+
+AS.name = ADDON_NAME
+AS.version = "0.7.1"
+
+local _, _, _, tocVersion = GetBuildInfo()
+AS.toc = tocVersion or 0
+AS.isForever = type(tocVersion) == "number" and tocVersion >= 16000 and tocVersion < 17000
+AS.atNeutralAH = false
+
+AS.defaults = {
+    settings = {
+        mode = "auto",        -- "auto" (BNet->Realm->Guild) | "bnet" | "guild" | "off"
+        autoSync = true,      -- auto-sync & auto-push recent scans on login
+        maxAgeHours = 6,
+        debug = false,
+        uiPos = nil,          -- { point, relPoint, x, y }
+        uiSize = nil,         -- { w, h }
+        uiScale = 1.0,        -- 0.70..1.50
+    },
+    muted = {},
+    metrics = {
+        totalItemsSent = 0,
+        totalItemsRecv = 0,
+        totalPacketsSent = 0,
+        totalPacketsRecv = 0,
+        localFullScans = 0,
+        lastLocalScanAt = 0,
+        lastAutoPushedAt = 0,
+        lastScan = nil,       -- { ts, items, packets, enc }
+        lastRecv = nil,       -- { ts, sender, applied, total, bytes, enc }
+    },
+}
+
+function AS:Metrics()
+    if not self.db then return nil end
+    if type(self.db.metrics) ~= "table" then self.db.metrics = {} end
+    return self.db.metrics
+end
+
+---------------------------------------------------------------------------
+-- Event dispatcher & internal pub/sub bus
+---------------------------------------------------------------------------
+local eventFrame = CreateFrame("Frame")
+local listeners = {}
+
+function AS:On(event, fn)
+    if not listeners[event] then
+        listeners[event] = {}
+        pcall(eventFrame.RegisterEvent, eventFrame, event)
+    end
+    listeners[event][#listeners[event] + 1] = fn
+end
+
+eventFrame:SetScript("OnEvent", function(_, event, ...)
+    local list = listeners[event]
+    if not list then return end
+    for i = 1, #list do
+        local ok, err = pcall(list[i], ...)
+        if not ok then AS:Debug(event .. ": " .. tostring(err)) end
+    end
+end)
+
+local callbacks = {}
+
+function AS:RegisterCallback(name, fn)
+    if not callbacks[name] then callbacks[name] = {} end
+    callbacks[name][#callbacks[name] + 1] = fn
+end
+
+function AS:Fire(name, ...)
+    local list = callbacks[name]
+    if not list then return end
+    for i = 1, #list do
+        local ok, err = pcall(list[i], ...)
+        if not ok then AS:Debug(name .. ": " .. tostring(err)) end
+    end
+end
+
+---------------------------------------------------------------------------
+-- Printing, debug log, and live UI activity feed
+---------------------------------------------------------------------------
+local CHAT_PREFIX = "|cff3cc9baAuctionatorShare|r: "
+
+function AS:Print(...)
+    local parts = {}
+    for i = 1, select("#", ...) do
+        parts[i] = tostring((select(i, ...)))
+    end
+    if DEFAULT_CHAT_FRAME and DEFAULT_CHAT_FRAME.AddMessage then
+        DEFAULT_CHAT_FRAME:AddMessage(CHAT_PREFIX .. table.concat(parts, " "))
+    end
+end
+
+AS.feed = {}
+AS.MAX_FEED = 60
+
+function AS:LogFeed(msg, kind)
+    local entry = {
+        ts = time(),
+        clock = date("%H:%M:%S"),
+        text = tostring(msg),
+        kind = kind or "info", -- "info" | "tx" | "rx" | "warn" | "peer"
+    }
+    table.insert(self.feed, 1, entry)
+    while #self.feed > self.MAX_FEED do
+        table.remove(self.feed)
+    end
+    self:Fire("FEED_UPDATED")
+end
+
+function AS:Debug(msg)
+    if self.db and self.db.settings and self.db.settings.debug then
+        self:Print("|cff888888" .. tostring(msg) .. "|r")
+    end
+end
+
+function AS.IsSecret(v)
+    return issecretvalue ~= nil and issecretvalue(v) or false
+end
+
+local function applyDefaults(target, defaults)
+    for k, v in pairs(defaults) do
+        if type(v) == "table" then
+            if type(target[k]) ~= "table" then target[k] = {} end
+            applyDefaults(target[k], v)
+        elseif target[k] == nil then
+            target[k] = v
+        end
+    end
+end
+
+---------------------------------------------------------------------------
+-- Clean-room Forever market identity & FNV-1a 4-char tag
+---------------------------------------------------------------------------
+local function getAuc()
+    return rawget(_G, "Auctionator")
+end
+
+local function safeCall(fn, ...)
+    if type(fn) ~= "function" then return nil end
+    local ok, val = pcall(fn, ...)
+    if not ok or AS.IsSecret(val) then return nil end
+    return val
+end
+
+function AS:PlayerName()
+    local name, surname = UnitName("player")
+    if AS.IsSecret(name) or type(name) ~= "string" or name == "" then return "You" end
+    if type(surname) == "string" and surname ~= "" and not AS.IsSecret(surname) then
+        local regUnique = rawget(_G, "RegionalUniqueNamesEnabled")
+        if (type(regUnique) == "function" and regUnique()) or self.isForever then
+            local consts = rawget(_G, "Constants")
+            local sep = consts and consts.CharacterNameSeparatorConsts
+                and consts.CharacterNameSeparatorConsts.CHARACTERNAME_SURNAME_SEPARATOR or " "
+            return name .. sep .. surname
+        end
+    end
+    return name
+end
+
+local function fallbackRuleset()
+    if C_GameRules and C_GameRules.IsGameRuleActive and Enum and Enum.GameRule then
+        local active = C_GameRules.IsGameRuleActive
+        local gr = Enum.GameRule
+        local pvpRule = rawget(gr, "PvPRuleset")
+        local rpRule = rawget(gr, "RPRuleset")
+        local hcRule = rawget(gr, "HardcoreRuleset")
+        local pvp = pvpRule and active(pvpRule)
+        local rp = rpRule and active(rpRule)
+        local hc = hcRule and active(hcRule)
+        if pvp and rp then return "RPPvP" end
+        if pvp then return "PvP" end
+        if rp then return "RP" end
+        if hc then return "HC" end
+        return "PvE"
+    end
+    return safeCall(GetNormalizedRealmName) or safeCall(GetRealmName) or "Realm"
+end
+
+function AS:MarketKey()
+    if self.marketKey then return self.marketKey end
+    local region = tostring(safeCall(GetCurrentRegion) or 0)
+    local Auc = getAuc()
+    if Auc and Auc.Variables and type(Auc.Variables.GetConnectedRealmRoot) == "function" then
+        local ok, root = pcall(Auc.Variables.GetConnectedRealmRoot)
+        if ok and type(root) == "string" and root ~= "" and not AS.IsSecret(root) then
+            return region .. ":" .. root
+        end
+    end
+    local faction = safeCall(UnitFactionGroup, "player") or "Neutral"
+    if type(faction) ~= "string" or faction == "" then faction = "Neutral" end
+    if self.isForever then
+        return region .. ":" .. fallbackRuleset() .. " " .. faction
+    end
+    local realm = safeCall(GetNormalizedRealmName) or safeCall(GetRealmName) or "Realm"
+    return region .. ":" .. realm .. " " .. faction
+end
+
+-- Pure Lua 5.1 8-bit XOR for FNV-1a hashing (no bit library required).
+local function bxorByte(a, b)
+    local res, bitVal = 0, 1
+    while a > 0 or b > 0 do
+        local ra, rb = a % 2, b % 2
+        if ra ~= rb then res = res + bitVal end
+        a = math.floor(a / 2)
+        b = math.floor(b / 2)
+        bitVal = bitVal * 2
+    end
+    return res
+end
+
+local B36 = "0123456789abcdefghijklmnopqrstuvwxyz"
+local function padB36(n, width)
+    n = math.floor(n or 0)
+    if n < 0 then n = 0 end
+    local s = ""
+    while n > 0 do
+        local r = n % 36
+        s = B36:sub(r + 1, r + 1) .. s
+        n = math.floor(n / 36)
+    end
+    while #s < width do s = "0" .. s end
+    return s
+end
+
+-- FNV-1a reduced mod 36^4 (1679616); stays well within 53-bit Lua doubles.
+function AS.HashTag(key)
+    key = tostring(key or "")
+    local h = 2166136261 % 1679616
+    for i = 1, #key do
+        local lo = h % 256
+        h = (h - lo) + bxorByte(lo, key:byte(i))
+        h = (h * 16777619) % 1679616
+    end
+    return padB36(h, 4)
+end
+
+function AS:MarketTag()
+    if not self.marketTag then
+        self.marketTag = AS.HashTag(self:MarketKey())
+    end
+    return self.marketTag
+end
+
+---------------------------------------------------------------------------
+-- Standalone Neutral AH (Blackwater) pause guard
+---------------------------------------------------------------------------
+local NEUTRAL_MAPS = {
+    [1434] = true, -- Stranglethorn Vale (Booty Bay)
+    [1446] = true, -- Tanaris (Gadgetzan)
+    [1452] = true, -- Winterspring (Everlook)
+}
+local NEUTRAL_ZONES = {
+    ["Booty Bay"] = true,
+    ["Gadgetzan"] = true,
+    ["Everlook"] = true,
+    ["Stranglethorn Vale"] = true,
+    ["Tanaris"] = true,
+    ["Winterspring"] = true,
+}
+
+local function checkNeutralAH()
+    if not AS.isForever then return false end
+    local npcFaction = safeCall(UnitFactionGroup, "npc")
+    local npcIsNeutral = (npcFaction == nil or npcFaction == "" or npcFaction == "Neutral")
+    if not npcIsNeutral then return false end
+
+    local mapID = C_Map and safeCall(C_Map.GetBestMapForUnit, "player") or nil
+    if mapID and NEUTRAL_MAPS[mapID] then return true end
+
+    local zone = safeCall(GetRealZoneText) or safeCall(GetZoneText)
+    local subzone = safeCall(GetSubZoneText)
+    if (type(zone) == "string" and NEUTRAL_ZONES[zone])
+        or (type(subzone) == "string" and NEUTRAL_ZONES[subzone]) then
+        return true
+    end
+    return false
+end
+
+function AS:IsNeutralAH()
+    return self.isForever and self.atNeutralAH == true
+end
+
+AS:On("AUCTION_HOUSE_SHOW", function()
+    local was = AS.atNeutralAH
+    AS.atNeutralAH = checkNeutralAH()
+    if AS.atNeutralAH then
+        AS:LogFeed("Neutral AH detected – sharing paused.", "warn")
+    end
+    if was ~= AS.atNeutralAH then
+        AS:Fire("HOUSE_CHANGED", AS.atNeutralAH)
+    end
+end)
+
+AS:On("AUCTION_HOUSE_CLOSED", function()
+    if AS.atNeutralAH then
+        AS.atNeutralAH = false
+        AS:LogFeed("Left neutral AH – sharing resumed.", "info")
+        AS:Fire("HOUSE_CHANGED", false)
+    end
+end)
+
+---------------------------------------------------------------------------
+-- Initialization
+---------------------------------------------------------------------------
+AS:On("ADDON_LOADED", function(name)
+    if name ~= ADDON_NAME then return end
+    AuctionatorShareDB = AuctionatorShareDB or {}
+    applyDefaults(AuctionatorShareDB, AS.defaults)
+    if not AuctionatorShareDB.migratedAuto then
+        if AuctionatorShareDB.settings and AuctionatorShareDB.settings.mode == "realm" then
+            AuctionatorShareDB.settings.mode = "auto"
+        end
+        AuctionatorShareDB.migratedAuto = true
+    end
+    AS.db = AuctionatorShareDB
+    AS:Fire("DB_READY")
+end)
+
+AS:On("PLAYER_LOGIN", function()
+    AS.marketKey = nil
+    AS.marketTag = nil
+    AS.marketKey = AS:MarketKey()
+    AS.marketTag = AS.HashTag(AS.marketKey)
+    AS:LogFeed("Initialized on " .. AS.marketKey .. " [" .. AS.marketTag .. "]", "info")
+    AS:Fire("MARKET_READY")
+end)
+
+---------------------------------------------------------------------------
+-- Addon compartment & slash commands
+---------------------------------------------------------------------------
+function AuctionatorShare_OnCompartmentClick()
+    if AS.UI and AS.UI.Toggle then AS.UI:Toggle() end
+end
+
+SLASH_AUCTIONATORSHARE1 = "/ashare"
+SLASH_AUCTIONATORSHARE2 = "/aucshare"
+
+SlashCmdList.AUCTIONATORSHARE = function(msg)
+    msg = (msg or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
+    local cmd, arg = msg:match("^(%S+)%s*(.*)$")
+    if not cmd or cmd == "" or cmd == "ui" or cmd == "show" then
+        if AS.UI and AS.UI.Toggle then AS.UI:Toggle() end
+        return
+    end
+
+    if cmd == "map" or cmd == "web" then
+        if AS.UI and AS.UI.Show then
+            AS.UI:Show()
+            if AS.UI.SelectTab then AS.UI:SelectTab("map") end
+        end
+        return
+    end
+
+    if cmd == "live" or cmd == "feed" then
+        if AS.UI and AS.UI.Show then
+            AS.UI:Show()
+            if AS.UI.SelectTab then AS.UI:SelectTab("live") end
+        end
+        return
+    end
+
+    if cmd == "kpi" or cmd == "stats" then
+        if AS.UI and AS.UI.Show then
+            AS.UI:Show()
+            if AS.UI.SelectTab then AS.UI:SelectTab("kpi") end
+        end
+        return
+    end
+
+    if cmd == "scale" then
+        local num = tonumber(arg)
+        if num and num >= 0.7 and num <= 1.5 then
+            if AS.UI and AS.UI.SetWindowScale then
+                AS.UI:SetWindowScale(num)
+            else
+                AS.db.settings.uiScale = num
+            end
+            AS:Print(string.format("Window scale set to %d%%.", math.floor(num * 100 + 0.5)))
+        else
+            AS:Print("Usage: /ashare scale <0.7 - 1.5>")
+        end
+        return
+    end
+
+    if cmd == "resetui" then
+        if AS.UI and AS.UI.ResetLayout then
+            AS.UI:ResetLayout()
+            AS:Print("Window position, size, and scale reset.")
+        end
+        return
+    end
+
+    if cmd == "status" then
+        local t = AS.Transport
+        local s = AS.db and AS.db.settings or {}
+        AS:Print(string.format("v%s | market=%s [%s] | mode=%s | enc=%s | neutralAH=%s",
+            AS.version, tostring(AS.marketKey or "?"), tostring(AS.marketTag or "?"),
+            tostring(s.mode),
+            tostring(t and t.activeEncoding or "?"),
+            tostring(AS:IsNeutralAH())))
+        if t and t.Report then t:Report() end
+    elseif cmd == "share" then
+        if arg == "realm" then arg = "auto" end
+        if arg == "auto" or arg == "bnet" or arg == "guild" or arg == "off" then
+            AS.db.settings.mode = arg
+            AS:LogFeed("Share mode set to " .. arg, "info")
+            AS:Fire("SETTINGS_CHANGED")
+        else
+            AS:Print("Usage: /ashare share [auto|bnet|guild|off]")
+        end
+    elseif cmd == "sync" then
+        if AS.Transport and AS.Transport.RequestSync then
+            local ok, why = AS.Transport:RequestSync()
+            if not ok then AS:Print("Sync skipped: " .. tostring(why)) end
+        end
+    elseif cmd == "push" then
+        if AS.Transport and AS.Transport.PushLocalSnapshot then
+            local n, pkts = AS.Transport:PushLocalSnapshot()
+            AS:Print(string.format("Queued %d items in %d packets.", n or 0, pkts or 0))
+        end
+    elseif cmd == "export" then
+        if AS.UI and AS.UI.ShowExport then
+            AS.UI:ShowExport()
+        elseif AS.Bridge and AS.Codec then
+            local recs = AS.Bridge:CollectSnapshot(0)
+            local code = AS.Codec.ExportSnapshot(recs)
+            AS:Print(string.format("Exported %d items (%d chars).", #recs, #code))
+        end
+    elseif cmd == "debug" then
+        AS.db.settings.debug = not AS.db.settings.debug
+        AS:Print("Debug " .. (AS.db.settings.debug and "on" or "off"))
+    else
+        AS:Print("Commands: /ashare | map | live | kpi | scale <0.7-1.5> | resetui | status | share [auto|bnet|guild|off] | sync | push | export | debug")
+    end
+end
