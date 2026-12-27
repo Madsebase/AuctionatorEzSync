@@ -5,7 +5,7 @@
 - **Project ID:** `1898249`
 - **Game:** World of Warcraft
 - **Flavor / Version:** Forever (`1.60.1`, `1.60.2`)
-- **Release Channel:** Beta (`v0.7.1-beta`)
+- **Release Channel:** Beta (`v0.7.5-beta.1`)
 - **Primary Category:** Auction & Economy
 - **Required Dependency:** Auctionator (`6124`)
 - **License:** MIT
@@ -25,9 +25,11 @@ Share live Auctionator AH prices automatically with friends and allies on WoW: F
 
 ## Fresh Auction House prices, shared live between online players
 
-Stop running full AH scans all day just to keep tooltips current. **Auctionator EzSync** syncs Auctionator prices **live between online players** on **WoW: Forever**. One person scans, everyone gets the updated prices straight into their own Auctionator database in the background.
+Stop running full AH scans all day to keep tooltips current. **Auctionator EzSync** syncs Auctionator prices **live between online players** on **WoW: Forever**. One person scans, and everyone else gets the updated prices written straight into their own Auctionator database in the background.
 
-**Requires:** [Auctionator](https://www.curseforge.com/wow/addons/auctionator) | **Status:** Beta (`v0.7.1`)
+Two-way automatic sync handles everything once you log in - peers compare compact 32-slice digests on login, when friends come online, and every 5 minutes in the background, transferring only what changed (over 1,500 items per Battle.net packet).
+
+**Requires:** [Auctionator](https://www.curseforge.com/wow/addons/auctionator) | **Status:** Beta (`v0.7.5`)
 
 ![How Auctionator EzSync Works](https://raw.githubusercontent.com/Madsebase/AuctionatorEzSync/main/assets/cf-how-it-works.png)
 
@@ -37,14 +39,14 @@ Stop running full AH scans all day just to keep tooltips current. **Auctionator 
 
 ## Quick start
 1. Install **Auctionator** and **Auctionator EzSync**.
-2. Log in. Sync starts automatically using **Auto** mode (Battle.net first, then a hidden realm channel, then guild chat).
-3. Type `/ezsync` to open the **3D Arcane Globe**, **Live Feed**, and **Ledger & KPIs** - or pick **Auto / BNet / Guild / Off**.
+2. Log in. Sync starts automatically in **Auto** mode (Battle.net first, then a hidden realm channel, then guild chat).
+3. Type `/ezsync` to open the **3D Brass Armillary Globe**, **Live Feed**, and **Ledger & KPIs** - or pick **Auto / BNet / Guild / Off**.
 
 ## Commands
 - `/ezsync` (or `/aez`) - Open or close the window
-- `/ezsync sync` - Pull missing prices from online allies
-- `/ezsync push` - Share today's local scan
-- `/ezsync share auto|bnet|guild|off` - Switch mode
+- `/ezsync sync` - Pull missing prices from online allies now
+- `/ezsync push` - Broadcast today's local scan
+- `/ezsync share auto|bnet|guild|off` - Switch transport mode
 - `/ezsync status` - Print active channel, encoding, and counters
 
 ## Beta testing
