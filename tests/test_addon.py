@@ -311,6 +311,7 @@ def make_peer(
             entry = lua.table(m=price, h=lua.table(), l=lua.table(), a=lua.table())
             auc_db_table[db_key] = entry
         entry.m = price
+        entry.h["1"] = price
         entry.a["1"] = qty
 
     def db_process_scan(self, item_indexes, callback=None):
@@ -597,7 +598,7 @@ def test_2_two_peer_process_scan_presence_and_kpi():
             alice["lua"].table(price=r["price"] + 500, available=2),
         ])
 
-    bob_sent_before = bob["ns"].Transport.stats.sent
+    bob_price_before = bob["ns"].Transport.stats.pricePktsSent
     alice_db = alice["lua"].globals().Auctionator.Database
     alice_db.ProcessScan(alice_db, idx_tbl)
     alice["run_timers"](1.0)  # runs ProcessScan async SetPrice tick (must NOT double-broadcast)
@@ -607,10 +608,10 @@ def test_2_two_peer_process_scan_presence_and_kpi():
         alice["ns"].Transport.FlushAll(alice["ns"].Transport)
         bob["run_timers"](1.0)
 
-    # Check exact delivery & zero echo/duplicate sends
+    # Check exact delivery & zero echo/duplicate sends (Bob may send a single S1 request, never price packets)
     applied = bob["ns"].Bridge.appliedTotal
     assert applied == expected_items and dropped >= 1, f"applied={applied} vs expected={expected_items} (dropped={dropped})"
-    assert bob["ns"].Transport.stats.sent == bob_sent_before, "Bob echoed peer data!"
+    assert bob["ns"].Transport.stats.pricePktsSent == bob_price_before, "Bob echoed peer price data!"
     assert alice["ns"].Transport.stats.itemsSent == 500, f"Duplicate sends! itemsSent={alice['ns'].Transport.stats.itemsSent}"
 
     # Verify KPI metrics on both peers
@@ -1353,6 +1354,147 @@ def test_11_audit_fixes():
     print("  OK: All audit fixes (#1–#11) verified!")
 
 
+def test_12_auto_two_way_sync():
+    print("[Test 12] Zero-click two-way auto-sync (post-reload DB, digest convergence, reverse login, merge, dedup)...")
+
+    def make_bnet_pair():
+        peers_by_gid = {}
+        online_gids = set()
+
+        def bnet_bus(sender_name, target_gid, prefix, raw_bytes):
+            if target_gid not in online_gids:
+                return
+            dst = peers_by_gid.get(target_gid)
+            if dst is not None:
+                dst["deliver_bnet"](101 if sender_name == "Ez" else 202, prefix, raw_bytes)
+
+        ez = make_peer("Ez", surname="Bankin", bnet_bus=bnet_bus, bnet_friends=[{"name": "Robina Hoodie", "gameID": 202}])
+        rob = make_peer("Robina Hoodie", bnet_bus=bnet_bus, bnet_friends=[{"name": "Ez Bankin", "gameID": 101}])
+        peers_by_gid[101] = ez
+        peers_by_gid[202] = rob
+        ez["_gid"] = 101
+        rob["_gid"] = 202
+        return ez, rob, online_gids
+
+    def login_peer(p, online_gids):
+        online_gids.add(p["_gid"])
+        p["fire_event"]("PLAYER_LOGIN")
+
+    def pump(a, b, steps=8, dt=1.0):
+        for _ in range(steps):
+            a["run_timers"](dt)
+            b["run_timers"](dt)
+            a["ns"].Transport.FlushBNetAll(a["ns"].Transport)
+            b["ns"].Transport.FlushBNetAll(b["ns"].Transport)
+            a["ns"].Transport.FlushAll(a["ns"].Transport)
+            b["ns"].Transport.FlushAll(b["ns"].Transport)
+
+    # 1) After /reload (localMeta empty, only Auctionator.Database.db + lastLocalScanAt)
+    ez, rob, og = make_bnet_pair()
+    now_ts = ez["state"]["now"]
+    ez["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    ez["ns"].Metrics(ez["ns"]).lastLocalScanAt = now_ts - 1800
+    for i in range(80):
+        ez["auc_db"][str(2000 + i)] = ez["lua"].table(
+            m=5000 + i * 25, h=ez["lua"].table(**{"1": 5000 + i * 25}), l=ez["lua"].table(), a=ez["lua"].table(**{"1": 2})
+        )
+    login_peer(ez, og)
+    pump(ez, rob, steps=6, dt=1.0)
+    rob["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    login_peer(rob, og)
+    pump(ez, rob, steps=8, dt=1.0)
+    assert rob["ns"].Bridge.appliedTotal == 80, f"Post-reload S1 expected 80 items, got {rob['ns'].Bridge.appliedTotal}"
+
+    # 2) Zero-byte convergence across /reload (localMeta cleared on both)
+    ez["ns"].Bridge.localMeta = ez["lua"].table()
+    rob["ns"].Bridge.localMeta = rob["lua"].table()
+    ez["ns"].Transport.InvalidateDigest(ez["ns"].Transport)
+    rob["ns"].Transport.InvalidateDigest(rob["ns"].Transport)
+    max_age = 6 * 3600
+    s_ez = ez["ns"].Bridge.CollectSnapshot(ez["ns"].Bridge, now_ts - max_age, max_age, ez["lua"].table(todayOnly=True, includeDB=True))
+    s_rob = rob["ns"].Bridge.CollectSnapshot(rob["ns"].Bridge, now_ts - max_age, max_age, rob["lua"].table(todayOnly=True, includeDB=True))
+    d_ez = ez["ns"].Transport.BuildDigest(s_ez)
+    d_rob = rob["ns"].Transport.BuildDigest(s_rob)
+    assert d_ez == d_rob, f"Digests did not converge across /reload: {d_ez[:12]} vs {d_rob[:12]}"
+    ez["state"]["sent_messages"].clear()
+    rob["state"]["sent_messages"].clear()
+    ez["state"]["clock"] += 70.0
+    rob["state"]["clock"] += 70.0
+    rob["ns"].Transport.RequestSync(rob["ns"].Transport)
+    pump(ez, rob, steps=4, dt=1.0)
+    p4_after = [m for m in ez["state"]["sent_messages"] if m[1].startswith(b"P4,")]
+    assert len(p4_after) == 0, f"Expected 0 P4 packets after convergence, got {len(p4_after)}"
+
+    # 3) Reverse login order: Rob logs in first with 0 items; Ez logs in later with 60 items in auc_db
+    ez2, rob2, og2 = make_bnet_pair()
+    rob2["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    login_peer(rob2, og2)
+    pump(ez2, rob2, steps=6, dt=1.0)
+    ez2["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    ez2["ns"].Metrics(ez2["ns"]).lastLocalScanAt = ez2["state"]["now"] - 900
+    for i in range(60):
+        ez2["auc_db"][str(3000 + i)] = ez2["lua"].table(
+            m=8000 + i * 30, h=ez2["lua"].table(**{"1": 8000 + i * 30}), l=ez2["lua"].table(), a=ez2["lua"].table(**{"1": 1})
+        )
+    login_peer(ez2, og2)
+    pump(ez2, rob2, steps=10, dt=1.0)
+    assert rob2["ns"].Bridge.appliedTotal == 60, f"Reverse login auto-pull expected 60 items, got {rob2['ns'].Bridge.appliedTotal}"
+
+    # 4) Two-way merge: Ez has 1001..1040, Rob has 1041..1080
+    ez3, rob3, og3 = make_bnet_pair()
+    ez3["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    rob3["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    ez3["ns"].Metrics(ez3["ns"]).lastLocalScanAt = ez3["state"]["now"] - 300
+    rob3["ns"].Metrics(rob3["ns"]).lastLocalScanAt = rob3["state"]["now"] - 300
+    for i in range(40):
+        ez3["auc_db"][str(1001 + i)] = ez3["lua"].table(
+            m=4000 + i * 10, h=ez3["lua"].table(**{"1": 4000 + i * 10}), l=ez3["lua"].table(), a=ez3["lua"].table(**{"1": 1})
+        )
+        rob3["auc_db"][str(1041 + i)] = rob3["lua"].table(
+            m=6000 + i * 10, h=rob3["lua"].table(**{"1": 6000 + i * 10}), l=rob3["lua"].table(), a=rob3["lua"].table(**{"1": 1})
+        )
+    login_peer(ez3, og3)
+    login_peer(rob3, og3)
+    pump(ez3, rob3, steps=10, dt=1.0)
+    for item_id in range(1001, 1081):
+        assert ez3["auc_db"][str(item_id)] is not None, f"Ez missing item {item_id} after 2-way merge"
+        assert rob3["auc_db"][str(item_id)] is not None, f"Rob missing item {item_id} after 2-way merge"
+    assert ez3["ns"].Bridge.appliedTotal >= 40 and rob3["ns"].Bridge.appliedTotal >= 40
+    ez3_p4 = [m for m in ez3["state"]["sent_messages"] if m[1].startswith(b"P4,")]
+    rob3_p4 = [m for m in rob3["state"]["sent_messages"] if m[1].startswith(b"P4,")]
+    assert len(ez3_p4) == 1 and len(rob3_p4) == 1, f"Expected 1 P4 each, got ez={len(ez3_p4)} rob={len(rob3_p4)}"
+
+    # 5) Anti-ping-pong dedup (S1_REPEAT_TTL): same (reqDigest, myDigest) within 10 min sends 0 P4
+    ez4, rob4, og4 = make_bnet_pair()
+    ez4["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    rob4["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    ez4["ns"].Metrics(ez4["ns"]).lastLocalScanAt = ez4["state"]["now"] - 300
+    for i in range(25):
+        ez4["auc_db"][str(5000 + i)] = ez4["lua"].table(
+            m=2000 + i * 15, h=ez4["lua"].table(**{"1": 2000 + i * 15}), l=ez4["lua"].table(), a=ez4["lua"].table(**{"1": 1})
+        )
+    login_peer(ez4, og4)
+    login_peer(rob4, og4)
+    pump(ez4, rob4, steps=10, dt=1.0)
+    # Manually inject identical stale S1 from rob4 (simulating no-op retry within 10 min)
+    rob4["ns"].Bridge.localMeta = rob4["lua"].table()
+    rob4["ns"].Transport.InvalidateDigest(rob4["ns"].Transport)
+    ez4["state"]["sent_messages"].clear()
+    stale_digest = "01" * 32
+    since_b36 = ez4["ns"].Codec.B36((ez4["state"]["now"] - 3600) // 60)
+    ez4["deliver_bnet"](202, "AucEzSync", f"S1,{ez4['ns'].MarketTag(ez4['ns'])},zz1,{since_b36},{stale_digest}".encode("latin-1"))
+    ez4["ns"].Transport.FlushBNetAll(ez4["ns"].Transport)
+    first_cnt = len([m for m in ez4["state"]["sent_messages"] if m[1].startswith(b"P4,")])
+    assert first_cnt == 1, f"Expected first synthetic S1 to send 1 P4, got {first_cnt}"
+    ez4["state"]["sent_messages"].clear()
+    ez4["deliver_bnet"](202, "AucEzSync", f"S1,{ez4['ns'].MarketTag(ez4['ns'])},zz2,{since_b36},{stale_digest}".encode("latin-1"))
+    ez4["ns"].Transport.FlushBNetAll(ez4["ns"].Transport)
+    second_cnt = len([m for m in ez4["state"]["sent_messages"] if m[1].startswith(b"P4,")])
+    assert second_cnt == 0, f"S1_REPEAT_TTL dedup failed: sent {second_cnt} P4 on repeat digest"
+
+    print("  OK: Zero-click post-reload sync, quantized digest convergence, reverse login, 2-way merge & dedup verified!")
+
+
 def main():
     test_1_codec_fuzz()
     test_2_two_peer_process_scan_presence_and_kpi()
@@ -1365,7 +1507,8 @@ def main():
     test_9_multipeer_s1_relay_and_bnet_sync()
     test_10_v07_bnet_probe_cascade_and_3d_globe()
     test_11_audit_fixes()
-    print("\nALL 11 TESTS PASSED.")
+    test_12_auto_two_way_sync()
+    print("\nALL 12 TESTS PASSED.")
 
 
 if __name__ == "__main__":

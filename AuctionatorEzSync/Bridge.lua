@@ -116,6 +116,7 @@ local function onHookedProcessScan(_, itemIndexes)
                 enc = AS.Transport and AS.Transport:QueueInfo().activeEncoding or "ascii",
             }
         end
+        if AS.Transport and AS.Transport.InvalidateDigest then AS.Transport:InvalidateDigest() end
         AS:Fire("STATS_UPDATED")
     end
 end
@@ -203,8 +204,20 @@ function Bridge:CollectSnapshot(sinceTs, maxAge, opts)
     -- Include raw Auctionator.Database.db entries (today's active items by default).
     local Auc = getAuc()
     local adb = Auc and Auc.Database and Auc.Database.db
-    if type(adb) == "table" and sinceTs == 0 then
-        local fallbackMin = math.floor(t / 60)
+    local m = AS:Metrics()
+    local knownTs = math.max((m and m.lastLocalScanAt) or 0, (m and m.lastRecv and m.lastRecv.ts) or 0)
+    local dbTs = nil
+    if knownTs > 0 and knownTs <= t and (t - knownTs) <= maxAge then
+        dbTs = knownTs
+    elseif sinceTs == 0 then
+        dbTs = t
+    elseif knownTs == 0 then
+        -- Auctionator has today's scan data from before EzSync recorded one (e.g. fresh install/alt)
+        dbTs = t - 600
+    end
+    local includeDB = (sinceTs == 0) or (opts.includeDB == true)
+    if type(adb) == "table" and includeDB and dbTs and dbTs >= sinceTs and (t - dbTs) <= maxAge then
+        local fallbackMin = math.floor(dbTs / 60)
         local dayKey = nil
         if Auc.Constants and Auc.Constants.SCAN_DAY_0 then
             dayKey = tostring(math.floor((t - Auc.Constants.SCAN_DAY_0) / 86400))
@@ -319,6 +332,7 @@ function Bridge:ApplyPeerRecords(sender, records)
             m.totalItemsRecv = (m.totalItemsRecv or 0) + applied
         end
         self.lastDbCountAt = 0
+        if AS.Transport and AS.Transport.InvalidateDigest then AS.Transport:InvalidateDigest() end
         AS:Fire("STATS_UPDATED")
     end
     return applied
