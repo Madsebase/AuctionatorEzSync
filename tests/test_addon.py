@@ -556,7 +556,6 @@ def test_2_two_peer_process_scan_presence_and_kpi():
                 is_p = (
                     raw_bytes.startswith(b"P1,")
                     or raw_bytes.startswith(b"P2,")
-                    or raw_bytes.startswith(b"P3,")
                     or raw_bytes.startswith(b"P4,")
                 )
                 if pname != sender_name and is_p:
@@ -795,12 +794,6 @@ def test_6_p3_bnet_turbo_and_delta():
     p = make_peer("Bench")
     codec = p["ns"].Codec
 
-    # Verify backward-compat P3 decode on a minimal synthetic P3 frame (count=1, id=100, price13=200c)
-    raw_p3 = bytes([0, 1, 0, 0, 100, (200 << 3) >> 8, (200 << 3) & 255])
-    enc_p3 = codec.EncodeBase91(raw_p3.decode("latin-1"))
-    res_p3 = codec.UnpackPacket(f"P3,fnv1,a,{codec.B36(29441500)},s1,2,{enc_p3}")
-    assert res_p3 is not None and res_p3.proto == "P3" and res_p3.records[1].id == 100 and res_p3.records[1].price == 200
-
     base_recs = []
     rng = random.Random(2026)
     for item_id in sorted(rng.sample(range(50, 24000), 4000)):
@@ -950,7 +943,7 @@ def test_7_p4_unified_bitstream():
     for i in range(1, len(tb_pkts) + 1):
         assert codec.UnpackPacket(tb_pkts[i]) is not None
 
-    # Backward compatibility: P1, P2, P3 (wire decode), P4 all unpack cleanly
+    # Backward compatibility: P1, P2, P4 all unpack cleanly
     sample = to_lua_records(p["lua"], plain_recs[:30])
     p1, _ = codec.PackPackets(sample, "hlf7", "a", "ascii", 254, p["lua"].table(compact=False))
     p2, _ = codec.PackPackets(sample, "hlf7", "b", "ascii", 254, p["lua"].table(compact=True))
@@ -958,11 +951,7 @@ def test_7_p4_unified_bitstream():
     for label, lst in (("P1", p1), ("P2", p2), ("P4", p4)):
         res = codec.UnpackPacket(lst[1])
         assert res is not None and res.proto == label, f"{label} unpack failed"
-    raw_p3 = bytes([0, 1, 0, 0, 42, (150 << 3) >> 8, (150 << 3) & 255])
-    p3_pkt = f"P3,hlf7,a,{codec.B36(29441500)},c,2,{codec.EncodeBase91(raw_p3.decode('latin-1'))}"
-    res_p3 = codec.UnpackPacket(p3_pkt)
-    assert res_p3 is not None and res_p3.proto == "P3"
-    print("  OK: P4 density, accuracy, gap-split, forbidden bytes, and P1–P4 compatibility verified")
+    print("  OK: P4 density, accuracy, gap-split, forbidden bytes, and P1/P2/P4 compatibility verified")
 
 
 def test_8_ctl_byte_budget_pacer():
@@ -1326,15 +1315,88 @@ def test_11_audit_fixes():
     age_dec = sec["ns"].Codec.UnpackPacket(age_pkts[1])
     assert age_dec.baseMin == old_min, f"Audit #7 failed: expected oldest min {old_min}, got {age_dec.baseMin}"
 
-    # #8: MaybeAutoPush skips stale scan (> AUTO_SCAN_MAX_AGE)
-    stale_p = make_peer("Stale")
-    stale_p["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
-    stale_p["fire_event"]("PLAYER_LOGIN")
-    stale_p["ns"].Transport.peers["Buddy"] = stale_p["lua"].table(name="Buddy", version="0.7.1", enc="8bit", items=10, shared=0, lastSeen=stale_p["state"]["now"])
-    stale_p["ns"].Metrics(stale_p["ns"]).lastLocalScanAt = stale_p["state"]["now"] - (8 * 3600)
-    stale_p["ns"].Bridge.localMeta["123"] = stale_p["lua"].table(ts=stale_p["state"]["now"] - 60, own=True, price=5000, qty=1)
-    n_push, _ = stale_p["ns"].Transport.MaybeAutoPush(stale_p["ns"].Transport)
-    assert n_push == 0, f"Audit #8 failed: stale scan pushed {n_push} items"
+    # #8: v0.7.5 regression: future timestamp clamping (#1)
+    fp = make_peer("FutureGuard")
+    fp["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    fp["fire_event"]("PLAYER_LOGIN")
+    fnow = fp["state"]["now"]
+    fp["ns"].Bridge.localMeta["888"] = fp["lua"].table(ts=fnow, own=True, price=5000, qty=1)
+    fut_recs = to_lua_records(fp["lua"], [
+        {"id": 888, "price": 9999, "qty": 1, "min": (fnow + 540) // 60, "keyKind": 0, "keyExtra": None},
+        {"id": 889, "price": 4200, "qty": 1, "min": (fnow + 540) // 60, "keyKind": 0, "keyExtra": None},
+    ])
+    assert fp["ns"].Bridge.ApplyPeerRecords(fp["ns"].Bridge, "FastClock", fut_recs) == 1
+    assert fp["ns"].Bridge.localMeta["888"].price == 5000, "Future ts bypassed OWN_GRACE_SECONDS!"
+    assert fp["ns"].Bridge.localMeta["889"].ts <= fnow, "Future ts was not clamped to now!"
+
+    # #2: ScanBNetFriends skips wrong wowProjectID & puts unknown friends behind P4 packets
+    bp = make_peer("BNetFilter")
+    bp["lua"].globals().WOW_PROJECT_ID = 10
+    bp["lua"].globals()._py_bn_num = lambda: 2
+    bp["lua"].globals()._py_bn_acc = lambda i: bp["lua"].table(
+        accountName=("RetailPal" if i == 1 else "ForeverPal"),
+        gameAccountInfo=bp["lua"].table(
+            isOnline=True,
+            gameAccountID=(301 if i == 1 else 302),
+            clientProgram="WoW",
+            wowProjectID=(1 if i == 1 else 10),
+            characterName=("RetailPal" if i == 1 else "ForeverPal"),
+        ),
+    )
+    bp["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    bp["fire_event"]("PLAYER_LOGIN")
+    bp["ns"].Transport.ClearQueue(bp["ns"].Transport)
+    bp["ns"].Transport.EnqueueBNet(bp["ns"].Transport, 999, "P4,eld2,8,abc,r1,x", False)
+    bp["state"]["sent_messages"].clear()
+    n_scanned = bp["ns"].Transport.ScanBNetFriends(bp["ns"].Transport, True, True)
+    assert n_scanned == 1, f"Expected 1 Forever friend pinged (skipping retail), got {n_scanned}"
+    assert bp["state"]["sent_messages"][0][1].startswith(b"P4,"), "Discovery H1 jumped ahead of queued P4!"
+
+    # #3: Export excludes stale 21-day entries (todayOnly) & round-trips cleanly
+    ep = make_peer("Exporter")
+    ep["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    ep["fire_event"]("PLAYER_LOGIN")
+    ep["auc_db"]["77701"] = ep["lua"].table(m=3000, h=ep["lua"].table(**{"0": 3000}), l=ep["lua"].table(), a=ep["lua"].table())
+    ep["auc_db"]["77702"] = ep["lua"].table(m=4000, h=ep["lua"].table(**{"1": 4000}), l=ep["lua"].table(), a=ep["lua"].table())
+    ep["ns"].UI.ShowExport(ep["ns"].UI)
+    exp_code = ep["ns"].UI.importFrame._edit.GetText(ep["ns"].UI.importFrame._edit)
+    exp_recs, exp_err = ep["ns"].Codec.ImportSnapshot(exp_code)
+    assert exp_err is None and exp_recs is not None
+    exp_ids = [exp_recs[i].id for i in range(1, len(exp_recs) + 1)]
+    assert 77702 in exp_ids and 77701 not in exp_ids, f"Export included stale item! ids={exp_ids}"
+
+    # #4: Per-market metrics isolation & legacy db.metrics migration
+    mp = make_peer("MultiRealm")
+    mp["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    mp["ns"].db.metrics = mp["lua"].table(totalItemsSent=77, totalItemsRecv=88, lastLocalScanAt=123456)
+    mp["ns"].db.migratedMetrics = False
+    mp["ns"].marketKey = "1:PvE Alliance"
+    assert mp["ns"].Metrics(mp["ns"]).totalItemsSent == 77
+    mp["ns"].marketKey = "1:PvE Horde"
+    assert mp["ns"].Metrics(mp["ns"]).totalItemsSent == 0, "Metrics leaked across factions!"
+    assert mp["ns"].Metrics(mp["ns"]).lastLocalScanAt == 0, "lastLocalScanAt leaked across factions!"
+
+    # #5: bnetRawSend increments pricePktsSent
+    btx_before = ez["ns"].Transport.stats.pricePktsSent
+    ez["ns"].Transport.EnqueueBNet(ez["ns"].Transport, 202, "P4,eld2,a,abc,r88,x", False)
+    ez["state"]["clock"] += 5.0
+    assert ez["ns"].Transport.FlushBNetOne(ez["ns"].Transport) is True
+    assert ez["ns"].Transport.stats.pricePktsSent == btx_before + 1, "bnetRawSend did not increment pricePktsSent!"
+
+    # #7: Late BNet E2 probe after 4s timeout still upgrades enc from ascii to 8bit
+    lp = make_peer("LateProbe", bnet_friends=[{"name": "SlowPal", "gameID": 404}])
+    lp["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    lp["fire_event"]("PLAYER_LOGIN")
+    lp["state"]["sent_messages"].clear()
+    lp["ns"].Transport.bnetPeers[404] = lp["lua"].table(name="SlowPal", lastSeen=lp["state"]["now"])
+    lp["ns"].Transport.StartBNetProbe(lp["ns"].Transport, 404)
+    e1_msg = next(m[1] for m in lp["state"]["sent_messages"] if m[1].startswith(b"E1,"))
+    e1_parts = e1_msg.split(b",", 3)
+    lp["run_timers"](5.0) # triggers 4s timeout -> falls back to ascii
+    assert lp["ns"].Transport.bnetPeers[404].enc == "ascii"
+    # Now late E2 arrives with intact PROBE_BYTES -> upgrades to 8bit!
+    lp["deliver_bnet"](404, "AucEzSync", b"E2," + e1_parts[1] + b"," + e1_parts[2] + b"," + e1_parts[3])
+    assert lp["ns"].Transport.bnetPeers[404].enc == "8bit", "Late E2 probe did not upgrade to 8bit!"
 
     # #10: onNoticeUser PASSWORD_CHANGED mutes attacker and rotates AucEzSync1 -> AucEzSync2
     rot_p = make_peer("Rotator")

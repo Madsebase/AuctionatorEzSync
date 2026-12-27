@@ -152,22 +152,6 @@ local function hashStr(s)
     return h
 end
 
-local function relAge(ts)
-    local d = math.max(0, time() - (ts or 0))
-    if d < 5 then return "just now" end
-    if d < 60 then return d .. "s ago" end
-    if d < 3600 then return math.floor(d / 60) .. "m ago" end
-    return math.floor(d / 3600) .. "h ago"
-end
-
-local function fmtCount(n)
-    n = math.floor(n or 0)
-    if n >= 1000 then
-        return (string.format("%.1fk", n / 1000):gsub("%.0k", "k"))
-    end
-    return tostring(n)
-end
-
 local function makeLine(parent, layer, thick, r, g, b, a)
     if type(parent.CreateLine) ~= "function" then return nil end
     local l = parent:CreateLine(nil, layer)
@@ -391,9 +375,9 @@ local function buildPeerPools(canvas)
             GameTooltip:AddDoubleLine("Transport:", viaText, 0.82, 0.76, 0.62, p.via == "bnet" and 0.74 or 0.95, p.via == "bnet" and 0.52 or 0.88, p.via == "bnet" and 1.0 or 0.70)
             GameTooltip:AddDoubleLine("Version:", "v" .. tostring(p.version or "?"), 0.82, 0.76, 0.62, 1, 1, 1)
             GameTooltip:AddDoubleLine("Encoding:", encText, 0.82, 0.76, 0.62, 0.50, 0.90, 0.70)
-            GameTooltip:AddDoubleLine("Items Known:", fmtCount(p.items or 0), 0.82, 0.76, 0.62, 1, 1, 1)
-            GameTooltip:AddDoubleLine("Received From:", fmtCount(p.shared or 0), 0.82, 0.76, 0.62, 0.36, 0.92, 0.54)
-            GameTooltip:AddDoubleLine("Last Seen:", relAge(p.lastSeen), 0.82, 0.76, 0.62, 0.95, 0.88, 0.70)
+            GameTooltip:AddDoubleLine("Items Known:", AS.FmtCount(p.items or 0), 0.82, 0.76, 0.62, 1, 1, 1)
+            GameTooltip:AddDoubleLine("Received From:", AS.FmtCount(p.shared or 0), 0.82, 0.76, 0.62, 0.36, 0.92, 0.54)
+            GameTooltip:AddDoubleLine("Last Seen:", AS.RelAge(p.lastSeen, true), 0.82, 0.76, 0.62, 0.95, 0.88, 0.70)
             GameTooltip:AddLine(" ")
             GameTooltip:AddLine("Click to pulse sync with this ally.", 0.62, 0.80, 1.0)
             GameTooltip:Show()
@@ -580,7 +564,7 @@ function MapUI:OnNetFX(dir, peerName, kind, count)
         else
             self:SpawnRipple(0, 0, r, g, b, 0.95)
         end
-        if (kind == "P1" or kind == "P2" or kind == "P3" or kind == "P4" or kind == "BNET") and (count or 0) > 0 then
+        if (kind == "P1" or kind == "P2" or kind == "P4" or kind == "BNET") and (count or 0) > 0 then
             self:SpawnRipple(0, 0, r, g, b, 0.95)
             self:SpawnPopup("+" .. tostring(count), 0, 38, r, math.min(1, g + 0.15), math.min(1, b + 0.15))
         end
@@ -815,7 +799,7 @@ function MapUI:SyncPeers()
     local myCount = AS.Bridge and AS.Bridge:GetDBItemCount() or 0
     if self.center then
         self.center._name:SetText(AS:PlayerName())
-        self.center._sub:SetText(fmtCount(myCount) .. " items")
+        self.center._sub:SetText(AS.FmtCount(myCount) .. " items")
     end
 
     self.peerByName = {}
@@ -846,7 +830,7 @@ function MapUI:SyncPeers()
             end
             node._name:SetText(p.name)
             if (p.shared or 0) > 0 then
-                node._sub:SetText("+" .. fmtCount(p.shared))
+                node._sub:SetText("+" .. AS.FmtCount(p.shared))
             else
                 node._sub:SetText("v" .. tostring(p.version or "?"))
             end

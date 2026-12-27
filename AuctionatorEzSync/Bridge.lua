@@ -21,10 +21,6 @@ local MAX_RECENT_PRICES = 25
 local OWN_GRACE_SECONDS = 240 -- Keep our own scan over a peer record within 4 min.
 local DEDUP_SECONDS = 5       -- ProcessScan invokes SetPrice asynchronously; avoid double-sending.
 
-local function getAuc()
-    return rawget(_G, "Auctionator")
-end
-
 local function now()
     return time()
 end
@@ -137,7 +133,7 @@ local function onHookedSetPrice(_, dbKey, buyoutPrice, available)
 end
 
 function Bridge:Attach()
-    local Auc = getAuc()
+    local Auc = AS.GetAuctionator()
     if self.hooked or not Auc or not Auc.Database then return end
     self.hooked = true
 
@@ -157,7 +153,7 @@ function Bridge:GetDBItemCount()
     if self.lastDbCountAt > 0 and (t - self.lastDbCountAt) < 10 then
         return self.lastDbCount
     end
-    local Auc = getAuc()
+    local Auc = AS.GetAuctionator()
     local count = 0
     if Auc and Auc.Database and type(Auc.Database.GetItemCount) == "function" then
         local ok, n = pcall(Auc.Database.GetItemCount, Auc.Database)
@@ -179,7 +175,7 @@ function Bridge:CollectSnapshot(sinceTs, maxAge, opts)
     opts = opts or {}
     local todayOnly = opts.todayOnly ~= false
     if opts.includeAll then todayOnly = false end
-    maxAge = maxAge or (((AS.db and AS.db.settings and AS.db.settings.maxAgeHours) or 6) * 3600)
+    maxAge = maxAge or AS.MAX_AGE_SECONDS
     local out = {}
     local seen = {}
 
@@ -202,7 +198,7 @@ function Bridge:CollectSnapshot(sinceTs, maxAge, opts)
     end
 
     -- Include raw Auctionator.Database.db entries (today's active items by default).
-    local Auc = getAuc()
+    local Auc = AS.GetAuctionator()
     local adb = Auc and Auc.Database and Auc.Database.db
     local m = AS:Metrics()
     local knownTs = math.max((m and m.lastLocalScanAt) or 0, (m and m.lastRecv and m.lastRecv.ts) or 0)
@@ -263,14 +259,14 @@ function Bridge:ApplyPeerRecords(sender, records)
     if AS:IsNeutralAH() or type(records) ~= "table" or #records == 0 then
         return 0
     end
-    local Auc = getAuc()
+    local Auc = AS.GetAuctionator()
     local adb = Auc and Auc.Database
     if not adb or type(adb.SetPrice) ~= "function" then
         return 0
     end
 
     local t = now()
-    local maxAge = (((AS.db and AS.db.settings and AS.db.settings.maxAgeHours) or 6) * 3600)
+    local maxAge = AS.MAX_AGE_SECONDS
     local applied = 0
 
     self.injecting = true
@@ -280,6 +276,7 @@ function Bridge:ApplyPeerRecords(sender, records)
             if type(r) == "table" and r.id and r.price and r.price > 0 then
                 local ts = (r.min or math.floor(t / 60)) * 60
                 if ts <= (t + 600) and (t - ts) <= maxAge then
+                    if ts > t then ts = t end
                     local dbKey = Codec.FormatDBKey(r.id, r.keyKind or 0, r.keyExtra)
                     local meta = self.localMeta[dbKey]
                     local accept = true

@@ -21,6 +21,7 @@ local MAX_W, MAX_H = 1080, 840
 local MAX_PEER_ROWS = 32
 local MAX_FEED_ROWS = 40
 local MAX_PRICE_ROWS = 32
+local MAX_EXPORT_ITEMS = 15000
 
 local BACKDROP_TEMPLATE = BackdropTemplateMixin and "BackdropTemplate" or nil
 
@@ -91,22 +92,6 @@ local function setBtnActive(btn, active)
         local fs = btn._fs or (btn.GetFontString and btn:GetFontString())
         if fs and fs.SetTextColor then fs:SetTextColor(0.95, 0.90, 0.78, 1) end
     end
-end
-
-local function relAge(ts)
-    local d = math.max(0, time() - (ts or 0))
-    if d < 5 then return "now" end
-    if d < 60 then return d .. "s" end
-    if d < 3600 then return math.floor(d / 60) .. "m" end
-    return math.floor(d / 3600) .. "h"
-end
-
-local function fmtCount(n)
-    n = math.floor(n or 0)
-    if n >= 1000 then
-        return (string.format("%.1fk", n / 1000):gsub("%.0k", "k"))
-    end
-    return tostring(n)
 end
 
 local function fmtMoney(copper)
@@ -203,6 +188,33 @@ end
 ---------------------------------------------------------------------------
 -- Classic Azerothian Export / Import dialog
 ---------------------------------------------------------------------------
+local function populateExport(f)
+    if not (AS.Bridge and AS.Codec) then return end
+    local recs = AS.Bridge:CollectSnapshot(0, nil, { todayOnly = true })
+    local total = #recs
+    if total == 0 then
+        f._edit:SetText("")
+        f._status:SetTextColor(1.0, 0.72, 0.28, 1)
+        f._status:SetText("No items scanned today to export.")
+        return
+    end
+    local toExport = recs
+    if total > MAX_EXPORT_ITEMS then
+        toExport = {}
+        for i = 1, MAX_EXPORT_ITEMS do toExport[i] = recs[i] end
+    end
+    local code = AS.Codec.ExportSnapshot(toExport)
+    f._edit:SetText(code)
+    f._edit:HighlightText()
+    f._edit:SetFocus()
+    f._status:SetTextColor(0.45, 0.92, 0.56, 1)
+    if total > MAX_EXPORT_ITEMS then
+        f._status:SetText(string.format("Exported %d / %d today's items (%d chars).", MAX_EXPORT_ITEMS, total, #code))
+    else
+        f._status:SetText(string.format("Exported %d today's items (%d chars).", total, #code))
+    end
+end
+
 function UI:EnsureImportModal()
     if self.importFrame then return self.importFrame end
     local f = CreateFrame("Frame", "AuctionatorEzSyncImportFrame", UIParent, BACKDROP_TEMPLATE)
@@ -267,14 +279,7 @@ function UI:EnsureImportModal()
     f._status = status
 
     local genBtn = makeBtn(f, "Generate", 92, 24, function()
-        if not (AS.Bridge and AS.Codec) then return end
-        local recs = AS.Bridge:CollectSnapshot(0, nil, { includeAll = true })
-        local code = AS.Codec.ExportSnapshot(recs)
-        eb:SetText(code)
-        eb:HighlightText()
-        eb:SetFocus()
-        status:SetTextColor(0.45, 0.92, 0.56, 1)
-        status:SetText(string.format("Exported %d items (%d chars).", #recs, #code))
+        populateExport(f)
     end)
     genBtn:SetPoint("BOTTOMRIGHT", -160, 14)
 
@@ -301,15 +306,7 @@ function UI:ShowExport()
     local f = self:EnsureImportModal()
     if not f then return end
     f:Show()
-    if AS.Bridge and AS.Codec then
-        local recs = AS.Bridge:CollectSnapshot(0, nil, { includeAll = true })
-        local code = AS.Codec.ExportSnapshot(recs)
-        f._edit:SetText(code)
-        f._edit:HighlightText()
-        f._edit:SetFocus()
-        f._status:SetTextColor(0.45, 0.92, 0.56, 1)
-        f._status:SetText(string.format("Exported %d items (%d chars).", #recs, #code))
-    end
+    populateExport(f)
 end
 
 ---------------------------------------------------------------------------
@@ -680,21 +677,29 @@ function UI:Create()
     local scanCard = CreateFrame("Frame", nil, pageKpi, BACKDROP_TEMPLATE)
     scanCard:SetSize(288, 66)
     scanCard:SetPoint("TOPLEFT", 14, -64)
+    if scanCard.SetClipsChildren then scanCard:SetClipsChildren(true) end
     leatherBox(scanCard, 0.90, 0.62, 0.49, 0.26)
     local scanTitle = scanCard:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     scanTitle:SetPoint("TOPLEFT", 10, -8)
     scanTitle:SetText("LATEST LOCAL SCAN")
     local scanLine1 = scanCard:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     scanLine1:SetPoint("TOPLEFT", 10, -26)
+    scanLine1:SetPoint("TOPRIGHT", -10, -26)
+    if scanLine1.SetJustifyH then scanLine1:SetJustifyH("LEFT") end
+    if scanLine1.SetWordWrap then scanLine1:SetWordWrap(false) end
     scanLine1:SetTextColor(1.0, 0.95, 0.82, 1)
     local scanLine2 = scanCard:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     scanLine2:SetPoint("TOPLEFT", 10, -44)
+    scanLine2:SetPoint("TOPRIGHT", -10, -44)
+    if scanLine2.SetJustifyH then scanLine2:SetJustifyH("LEFT") end
+    if scanLine2.SetWordWrap then scanLine2:SetWordWrap(false) end
     scanLine2:SetTextColor(0.80, 0.72, 0.56, 1)
     f._scanCard, f._scanLine1, f._scanLine2 = scanCard, scanLine1, scanLine2
 
     local recvCard = CreateFrame("Frame", nil, pageKpi, BACKDROP_TEMPLATE)
     recvCard:SetSize(288, 66)
     recvCard:SetPoint("TOPLEFT", scanCard, "TOPRIGHT", 8, 0)
+    if recvCard.SetClipsChildren then recvCard:SetClipsChildren(true) end
     leatherBox(recvCard, 0.90, 0.62, 0.49, 0.26)
     local recvTitle = recvCard:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     recvTitle:SetPoint("TOPLEFT", 10, -8)
@@ -702,9 +707,15 @@ function UI:Create()
     recvTitle:SetText("LATEST RECEIVED")
     local recvLine1 = recvCard:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     recvLine1:SetPoint("TOPLEFT", 10, -26)
+    recvLine1:SetPoint("TOPRIGHT", -10, -26)
+    if recvLine1.SetJustifyH then recvLine1:SetJustifyH("LEFT") end
+    if recvLine1.SetWordWrap then recvLine1:SetWordWrap(false) end
     recvLine1:SetTextColor(1.0, 0.95, 0.82, 1)
     local recvLine2 = recvCard:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     recvLine2:SetPoint("TOPLEFT", 10, -44)
+    recvLine2:SetPoint("TOPRIGHT", -10, -44)
+    if recvLine2.SetJustifyH then recvLine2:SetJustifyH("LEFT") end
+    if recvLine2.SetWordWrap then recvLine2:SetWordWrap(false) end
     recvLine2:SetTextColor(0.80, 0.72, 0.56, 1)
     f._recvCard, f._recvLine1, f._recvLine2 = recvCard, recvLine1, recvLine2
 
@@ -724,15 +735,15 @@ function UI:Create()
     colItem:SetTextColor(0.76, 0.66, 0.46, 1)
     colItem:SetText("ITEM")
     local colPrice = pricePane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    colPrice:SetPoint("TOPRIGHT", -196, -24)
+    colPrice:SetPoint("TOPRIGHT", -218, -24)
     colPrice:SetTextColor(0.76, 0.66, 0.46, 1)
     colPrice:SetText("PRICE")
     local colQty = pricePane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    colQty:SetPoint("TOPRIGHT", -138, -24)
+    colQty:SetPoint("TOPRIGHT", -168, -24)
     colQty:SetTextColor(0.76, 0.66, 0.46, 1)
     colQty:SetText("QTY")
     local colFrom = pricePane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    colFrom:SetPoint("TOPRIGHT", -60, -24)
+    colFrom:SetPoint("TOPRIGHT", -56, -24)
     colFrom:SetTextColor(0.76, 0.66, 0.46, 1)
     colFrom:SetText("FROM")
     local colAge = pricePane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
@@ -748,7 +759,7 @@ function UI:Create()
         row:EnableMouse(true)
 
         local rPrice = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        rPrice:SetPoint("RIGHT", -188, 0)
+        rPrice:SetPoint("RIGHT", -210, 0)
         local rItem = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
         rItem:SetPoint("LEFT", 2, 0)
         rItem:SetPoint("RIGHT", rPrice, "LEFT", -8, 0)
@@ -756,10 +767,13 @@ function UI:Create()
         if rItem.SetWordWrap then rItem:SetWordWrap(false) end
         rItem:SetTextColor(1.0, 0.94, 0.80, 1)
         local rQty = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        rQty:SetPoint("RIGHT", -130, 0)
+        rQty:SetPoint("RIGHT", -160, 0)
         rQty:SetTextColor(0.84, 0.78, 0.66, 1)
         local rFrom = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        rFrom:SetPoint("RIGHT", -52, 0)
+        rFrom:SetPoint("RIGHT", -48, 0)
+        rFrom:SetWidth(108)
+        if rFrom.SetJustifyH then rFrom:SetJustifyH("RIGHT") end
+        if rFrom.SetWordWrap then rFrom:SetWordWrap(false) end
         rFrom:SetTextColor(0.45, 0.90, 0.62, 1)
         local rAge = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
         rAge:SetPoint("RIGHT", -2, 0)
@@ -874,10 +888,14 @@ function UI:Refresh()
 
     f._marketLbl:SetText(string.format("Realm: |cffffd100%s|r  [%s]", tostring(AS.marketKey or "?"), tostring(AS.marketTag or "?")))
 
+    local curMode = s.mode or "auto"
+    if curMode == "realm" then curMode = "auto" end
+    for k, btn in pairs(f._modeBtns) do setBtnActive(btn, k == curMode) end
+
     local statusText, tone = "Off", "warn"
     if t and t.StatusLabel then statusText, tone = t:StatusLabel() end
     if tone == "ok" then
-        local autoTag = (s.autoSync ~= false) and " |cff95d5ff(Auto)|r" or ""
+        local autoTag = (curMode == "auto") and " |cff95d5ff(Auto)|r" or ""
         f._statusTxt:SetTextColor(0.38, 0.94, 0.56, 1)
         f._statusTxt:SetText("Connected: " .. statusText .. autoTag)
     else
@@ -893,10 +911,6 @@ function UI:Refresh()
         end
     end
 
-    local curMode = s.mode or "auto"
-    if curMode == "realm" then curMode = "auto" end
-    for k, btn in pairs(f._modeBtns) do setBtnActive(btn, k == curMode) end
-
     local peers = t and t:GetOnlinePeers() or {}
     local stats = t and t.stats or {}
     local applied = b and b.appliedTotal or 0
@@ -904,9 +918,9 @@ function UI:Refresh()
 
     -- Live Feed cards
     f._cardPeers._value:SetText(tostring(#peers))
-    f._cardPeers._sub:SetText("You: " .. fmtCount(myCount) .. " items")
-    f._cardSynced._value:SetText(fmtCount(applied))
-    f._cardSynced._sub:SetText("Sent: " .. fmtCount(stats.itemsSent or 0))
+    f._cardPeers._sub:SetText("You: " .. AS.FmtCount(myCount) .. " items")
+    f._cardSynced._value:SetText(AS.FmtCount(applied))
+    f._cardSynced._sub:SetText("Sent: " .. AS.FmtCount(stats.itemsSent or 0))
     local txPkts = stats.pricePktsSent or 0
     local rxPkts = stats.pricePktsRecv or 0
     local avg = txPkts > 0 and string.format("%.1f/pkt", (stats.itemsSent or 0) / txPkts) or "–"
@@ -924,7 +938,7 @@ function UI:Refresh()
     if row1 then
         row1._dot:SetColorTexture(1.0, 0.82, 0.25, 1)
         row1._name:SetText(meName .. " |cffc4ad7e(You)|r")
-        row1._meta:SetText(fmtCount(myCount) .. " items")
+        row1._meta:SetText(AS.FmtCount(myCount) .. " items")
         row1:Show()
     end
     local maxPeerRows = self.visiblePeerRows or 12
@@ -939,7 +953,7 @@ function UI:Refresh()
             end
             row._name:SetText(p.name)
             local tag = p.via == "bnet" and "BN" or "CH"
-            row._meta:SetText(string.format("%s v%s · %s", tag, p.version or "?", relAge(p.lastSeen)))
+            row._meta:SetText(string.format("%s v%s · %s", tag, p.version or "?", AS.RelAge(p.lastSeen)))
             row:Show()
         else
             row:Hide()
@@ -970,20 +984,20 @@ function UI:Refresh()
     local lifeScans = m.localFullScans or 0
     local lifeAvg = lifeTxP > 0 and string.format("%.1f/pkt", lifeSent / lifeTxP) or "–"
 
-    f._kpiSent._value:SetText(fmtCount(lifeSent))
-    f._kpiSent._sub:SetText("Session: " .. fmtCount(stats.itemsSent or 0))
-    f._kpiRecv._value:SetText(fmtCount(lifeRecv))
-    f._kpiRecv._sub:SetText("Session: " .. fmtCount(applied))
+    f._kpiSent._value:SetText(AS.FmtCount(lifeSent))
+    f._kpiSent._sub:SetText("Session: " .. AS.FmtCount(stats.itemsSent or 0))
+    f._kpiRecv._value:SetText(AS.FmtCount(lifeRecv))
+    f._kpiRecv._sub:SetText("Session: " .. AS.FmtCount(applied))
     f._kpiScans._value:SetText(tostring(lifeScans))
     f._kpiScans._sub:SetText("Session: " .. tostring(b and b.sessionScans or 0))
     f._kpiDensity._value:SetText(lifeAvg)
-    f._kpiDensity._sub:SetText(string.format("Pkts: %s / %s", fmtCount(lifeTxP), fmtCount(lifeRxP)))
+    f._kpiDensity._sub:SetText(string.format("Pkts: %s / %s", AS.FmtCount(lifeTxP), AS.FmtCount(lifeRxP)))
 
     local ls = m.lastScan
     if ls then
         local lsAvg = (ls.packets and ls.packets > 0) and string.format("%.1f/pkt", ls.items / ls.packets) or "–"
-        f._scanLine1:SetText(string.format("%s items in %s pkts (%s)", fmtCount(ls.items or 0), tostring(ls.packets or 0), lsAvg))
-        f._scanLine2:SetText(string.format("%s ago (%s) · %s", relAge(ls.ts), date("%H:%M:%S", ls.ts or time()), tostring(ls.enc or "?")))
+        f._scanLine1:SetText(string.format("%s items in %s pkts (%s)", AS.FmtCount(ls.items or 0), tostring(ls.packets or 0), lsAvg))
+        f._scanLine2:SetText(string.format("%s ago (%s) · %s", AS.RelAge(ls.ts), date("%H:%M:%S", ls.ts or time()), tostring(ls.enc or "?")))
     else
         f._scanLine1:SetText("No local scan yet")
         f._scanLine2:SetText("Run a Full Scan in Auctionator to record")
@@ -992,7 +1006,7 @@ function UI:Refresh()
     local lr = m.lastRecv
     if lr then
         f._recvLine1:SetText(string.format("%s: +%d / %d items", tostring(lr.sender or "?"), lr.applied or 0, lr.total or 0))
-        f._recvLine2:SetText(string.format("%s ago · %dB · %s", relAge(lr.ts), lr.bytes or 0, tostring(lr.enc or "?")))
+        f._recvLine2:SetText(string.format("%s ago · %dB · %s", AS.RelAge(lr.ts), lr.bytes or 0, tostring(lr.enc or "?")))
     else
         f._recvLine1:SetText("No peer data yet")
         f._recvLine2:SetText("Waiting for price updates from allies")
@@ -1009,7 +1023,7 @@ function UI:Refresh()
             row._price:SetText(fmtMoney(entry.price))
             row._qty:SetText("x" .. tostring(entry.qty or 1))
             row._from:SetText(tostring(entry.sender or "?"))
-            row._age:SetText(relAge(entry.ts))
+            row._age:SetText(AS.RelAge(entry.ts))
             row:Show()
         else
             row._itemID = nil
@@ -1042,6 +1056,22 @@ function UI:Toggle()
     end
 end
 
+UI.refreshPending = false
+
+function UI:ScheduleRefresh()
+    if not self.frame or not self.frame:IsShown() then return end
+    if C_Timer and C_Timer.After then
+        if self.refreshPending then return end
+        self.refreshPending = true
+        C_Timer.After(0, function()
+            UI.refreshPending = false
+            UI:Refresh()
+        end)
+    else
+        self:Refresh()
+    end
+end
+
 for _, evt in ipairs({ "FEED_UPDATED", "PEERS_UPDATED", "STATS_UPDATED", "SETTINGS_CHANGED", "HOUSE_CHANGED" }) do
-    AS:RegisterCallback(evt, function() UI:Refresh() end)
+    AS:RegisterCallback(evt, function() UI:ScheduleRefresh() end)
 end

@@ -11,7 +11,6 @@ Codec.MAX_PACKET_LEN = 254
 Codec.BNET_MAX_LEN = 3980
 Codec.PROTO_VERSION = "P1"
 Codec.PROTO_V2 = "P2"
-Codec.PROTO_V3 = "P3"
 Codec.PROTO_V4 = "P4"
 Codec.EXPORT_PREFIX = "!AEZ1:"
 Codec.KEY_PLAIN = 0
@@ -379,10 +378,10 @@ local function appendRecord(buf, rec, prevId, baseMin, isV2, compact)
     end
 end
 
-local function encodeRecordSlice(records, baseMin, isV2, compact)
+local function encodeRecordSlice(records, baseMin, isV2, compact, startIdx, endIdx)
     local buf = {}
     local prevId = 0
-    for i = 1, #records do
+    for i = startIdx or 1, endIdx or #records do
         local r = records[i]
         appendRecord(buf, r, prevId, baseMin, isV2, compact)
         prevId = floor(r.id)
@@ -494,17 +493,6 @@ local function normalizeAndSort(records)
 end
 
 ---------------------------------------------------------------------------
--- 13-bit floating-point price decoder (backward compat for P3 packets)
--- 5-bit exponent (0..31) + 8-bit mantissa (0..255)
----------------------------------------------------------------------------
-function Codec.DecodePrice13(u13)
-    u13 = floor(u13 or 0)
-    local e = floor(u13 / 256)
-    local m = u13 % 256
-    return m * (POW2_F16[e] or 1)
-end
-
----------------------------------------------------------------------------
 -- Pure Lua 5.1 MSB-first bitstream writer/reader & Golomb-Rice coding
 ---------------------------------------------------------------------------
 local function newBitWriter()
@@ -587,43 +575,6 @@ local function newBitReader(s)
         return q * POW2[k + 1] + rem
     end
     return r
-end
-
-local function decodeP3Slice(raw, baseMin, k)
-    local r = newBitReader(raw)
-    local countHi = r.readBits(8)
-    local countLo = r.readBits(8)
-    if not countHi or not countLo then return nil, "truncated P3 count" end
-    local count = countHi * 256 + countLo
-    if count <= 0 then return nil, "invalid P3 count" end
-
-    local i2 = r.readBits(8)
-    local i1 = r.readBits(8)
-    local i0 = r.readBits(8)
-    if not i2 or not i1 or not i0 then return nil, "truncated P3 firstID" end
-    local id = i2 * 65536 + i1 * 256 + i0
-    local p13 = r.readBits(13)
-    if not p13 then return nil, "truncated P3 firstPrice" end
-
-    local out = {}
-    local p0 = Codec.DecodePrice13(p13)
-    if p0 > 0 and id > 0 then
-        out[1] = { id = id, price = p0, qty = 1, min = baseMin, keyKind = Codec.KEY_PLAIN, keyExtra = nil }
-    end
-
-    local prevId = id
-    for _ = 2, count do
-        local gap = r.readGolombRice(k)
-        if not gap then return nil, "truncated P3 gap" end
-        local np13 = r.readBits(13)
-        if not np13 then return nil, "truncated P3 price" end
-        local curId = prevId + gap
-        local curP = Codec.DecodePrice13(np13)
-        if curId <= 0 or curP <= 0 then return nil, "invalid P3 record" end
-        out[#out + 1] = { id = curId, price = curP, qty = 1, min = baseMin, keyKind = Codec.KEY_PLAIN, keyExtra = nil }
-        prevId = curId
-    end
-    return out
 end
 
 ---------------------------------------------------------------------------
@@ -1140,6 +1091,15 @@ end
 ---------------------------------------------------------------------------
 -- Packet packing & unpacking (<= maxLen self-contained packets)
 ---------------------------------------------------------------------------
+local function varintLen(n)
+    local len = 1
+    while n >= 128 do
+        n = floor(n / 128)
+        len = len + 1
+    end
+    return len
+end
+
 function Codec.PackPackets(records, tag, rid, encoding, maxLen, opts)
     maxLen = maxLen or Codec.MAX_PACKET_LEN
     encoding = encoding == "8bit" and "8bit" or "ascii"
@@ -1151,6 +1111,7 @@ function Codec.PackPackets(records, tag, rid, encoding, maxLen, opts)
     end
     local proto = compact and Codec.PROTO_V2 or Codec.PROTO_VERSION
     local isV2 = compact
+    local encFactor = encoding == "8bit" and 1.02 or 1.22
 
     local sorted = normalizeAndSort(records)
     local packets = {}
@@ -1158,46 +1119,66 @@ function Codec.PackPackets(records, tag, rid, encoding, maxLen, opts)
     local total = #sorted
 
     while idx <= total do
-        local baseMin = 0
-        local rawBuf = {}
-        local chunkRecs = {}
-        local prevId = 0
-        local lastGoodPacket = nil
-        local lastGoodCount = 0
+        local baseMin0 = sorted[idx].min or 0
+        local headerMaxLen = #(proto .. "," .. tag .. ",a," .. Codec.B36(baseMin0) .. "," .. rid .. ",")
+        local maxRawBytes = floor((maxLen - headerMaxLen) / encFactor)
 
+        local estBytes = 0
+        local prevId = 0
+        local count = 0
         local j = idx
         while j <= total do
             local r = sorted[j]
-            if r.min > baseMin then
-                baseMin = r.min
-                chunkRecs[#chunkRecs + 1] = r
-                rawBuf = { encodeRecordSlice(chunkRecs, baseMin, isV2, compact) }
-            else
-                chunkRecs[#chunkRecs + 1] = r
-                appendRecord(rawBuf, r, prevId, baseMin, isV2, compact)
-            end
-            prevId = r.id
-
-            local raw = concat(rawBuf)
-            local enc, encChar = encodeBytes(raw, encoding)
-            local header = proto .. "," .. tag .. "," .. encChar .. "," .. Codec.B36(baseMin) .. "," .. rid .. ","
-            local pkt = header .. enc
-
-            if #pkt <= maxLen then
-                lastGoodPacket = pkt
-                lastGoodCount = #chunkRecs
-                j = j + 1
-            else
-                if lastGoodCount == 0 then
-                    idx = idx + 1
+            local gap = r.id - prevId
+            local b = 1 + (gap >= 15 and varintLen(gap - 15) or 0)
+            if isV2 then
+                if compact and r.price >= 128 then
+                    b = b + 2
+                else
+                    b = b + varintLen(r.price)
                 end
+            else
+                local silver = (r.price >= 100) and (r.price % 100 == 0)
+                b = b + varintLen(silver and (r.price / 100) or r.price)
+            end
+            if not compact and (r.qty or 1) ~= 1 then
+                b = b + varintLen(r.qty or 1)
+            end
+            if (r.min or baseMin0) ~= baseMin0 then
+                b = b + 1
+            end
+            if r.keyKind == Codec.KEY_SUFFIX or r.keyKind == Codec.KEY_ILVL then
+                b = b + 1 + varintLen(r.keyExtra or 0)
+            end
+            if count > 0 and (estBytes + b) > maxRawBytes then
                 break
             end
+            estBytes = estBytes + b
+            prevId = r.id
+            count = count + 1
+            j = j + 1
         end
 
-        if lastGoodPacket then
-            packets[#packets + 1] = lastGoodPacket
-            idx = idx + lastGoodCount
+        local function buildPkt(cnt)
+            local bm = 0
+            for i = idx, idx + cnt - 1 do
+                local m = sorted[i].min or 0
+                if m > bm then bm = m end
+            end
+            local raw = encodeRecordSlice(sorted, bm, isV2, compact, idx, idx + cnt - 1)
+            local enc, encChar = encodeBytes(raw, encoding)
+            return proto .. "," .. tag .. "," .. encChar .. "," .. Codec.B36(bm) .. "," .. rid .. "," .. enc
+        end
+
+        local maxAllowed = total - idx + 1
+        local pkt
+        count, pkt = refinePacketCount(count, maxAllowed, maxLen, buildPkt)
+
+        if #pkt <= maxLen then
+            packets[#packets + 1] = pkt
+            idx = idx + count
+        else
+            idx = idx + 1
         end
     end
 
@@ -1223,26 +1204,6 @@ function Codec.UnpackPacket(text)
         if not records then return nil, rerr end
         return {
             proto = Codec.PROTO_V4,
-            tag = tag,
-            enc = encChar == "8" and "8bit" or "ascii",
-            baseMin = baseMin,
-            rid = rid,
-            records = records,
-        }
-    end
-    if text:sub(1, 3) == "P3," then
-        local tag, encChar, baseStr, rid, kStr, payload = text:match("^P3,([^,]+),([^,]+),([^,]+),([^,]+),(%d+),(.*)$")
-        if not tag then return nil, "bad P3 header" end
-        if encChar ~= "8" and encChar ~= "a" then return nil, "unknown encoding" end
-        local baseMin = Codec.N36(baseStr)
-        local k = tonumber(kStr)
-        if not baseMin or not k or k < 0 or k > 8 then return nil, "bad P3 params" end
-        local raw, err = decodeBytes(payload, encChar)
-        if not raw then return nil, err end
-        local records, rerr = decodeP3Slice(raw, baseMin, k)
-        if not records then return nil, rerr end
-        return {
-            proto = Codec.PROTO_V3,
             tag = tag,
             enc = encChar == "8" and "8bit" or "ascii",
             baseMin = baseMin,

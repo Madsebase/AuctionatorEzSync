@@ -3,7 +3,8 @@ local ADDON_NAME, AS = ...
 _G.AuctionatorEzSync = AS
 
 AS.name = ADDON_NAME
-AS.version = "0.7.4"
+AS.version = "0.7.5"
+AS.MAX_AGE_SECONDS = 6 * 3600
 
 local _, _, _, tocVersion = GetBuildInfo()
 AS.toc = tocVersion or 0
@@ -13,31 +14,54 @@ AS.atNeutralAH = false
 AS.defaults = {
     settings = {
         mode = "auto",        -- "auto" (BNet->Realm->Guild) | "bnet" | "guild" | "off"
-        autoSync = true,      -- auto-sync & auto-push recent scans on login
-        maxAgeHours = 6,
         debug = false,
         uiPos = nil,          -- { point, relPoint, x, y }
         uiSize = nil,         -- { w, h }
         uiScale = 1.0,        -- 0.70..1.50
     },
     muted = {},
-    metrics = {
+    metricsByMarket = {},
+}
+
+local function newMetricsBucket()
+    return {
         totalItemsSent = 0,
         totalItemsRecv = 0,
         totalPacketsSent = 0,
         totalPacketsRecv = 0,
         localFullScans = 0,
         lastLocalScanAt = 0,
-        lastAutoPushedAt = 0,
         lastScan = nil,       -- { ts, items, packets, enc }
         lastRecv = nil,       -- { ts, sender, applied, total, bytes, enc }
-    },
-}
+    }
+end
 
 function AS:Metrics()
     if not self.db then return nil end
-    if type(self.db.metrics) ~= "table" then self.db.metrics = {} end
-    return self.db.metrics
+    if type(self.db.metricsByMarket) ~= "table" then self.db.metricsByMarket = {} end
+    local key = self.marketKey or self:MarketKey()
+    if not self.db.migratedMetrics then
+        self.db.migratedMetrics = true
+        if type(self.db.metrics) == "table" and not self.db.metricsByMarket[key] then
+            local old = self.db.metrics
+            self.db.metricsByMarket[key] = {
+                totalItemsSent = old.totalItemsSent or 0,
+                totalItemsRecv = old.totalItemsRecv or 0,
+                totalPacketsSent = old.totalPacketsSent or 0,
+                totalPacketsRecv = old.totalPacketsRecv or 0,
+                localFullScans = old.localFullScans or 0,
+                lastLocalScanAt = old.lastLocalScanAt or 0,
+                lastScan = old.lastScan,
+                lastRecv = old.lastRecv,
+            }
+        end
+    end
+    local bucket = self.db.metricsByMarket[key]
+    if type(bucket) ~= "table" then
+        bucket = newMetricsBucket()
+        self.db.metricsByMarket[key] = bucket
+    end
+    return bucket
 end
 
 ---------------------------------------------------------------------------
@@ -135,8 +159,30 @@ end
 ---------------------------------------------------------------------------
 -- Clean-room Forever market identity & FNV-1a 4-char tag
 ---------------------------------------------------------------------------
-local function getAuc()
+function AS.GetAuctionator()
     return rawget(_G, "Auctionator")
+end
+
+function AS.FmtCount(n)
+    n = math.floor(n or 0)
+    if n >= 1000 then
+        return (string.format("%.1fk", n / 1000):gsub("%.0k", "k"))
+    end
+    return tostring(n)
+end
+
+function AS.RelAge(ts, verbose)
+    local d = math.max(0, time() - (ts or 0))
+    if d < 5 then return verbose and "just now" or "now" end
+    local s
+    if d < 60 then
+        s = d .. "s"
+    elseif d < 3600 then
+        s = math.floor(d / 60) .. "m"
+    else
+        s = math.floor(d / 3600) .. "h"
+    end
+    return verbose and (s .. " ago") or s
 end
 
 local function safeCall(fn, ...)
@@ -183,7 +229,7 @@ end
 function AS:MarketKey()
     if self.marketKey then return self.marketKey end
     local region = tostring(safeCall(GetCurrentRegion) or 0)
-    local Auc = getAuc()
+    local Auc = AS.GetAuctionator()
     if Auc and Auc.Variables and type(Auc.Variables.GetConnectedRealmRoot) == "function" then
         local ok, root = pcall(Auc.Variables.GetConnectedRealmRoot)
         if ok and type(root) == "string" and root ~= "" and not AS.IsSecret(root) then
@@ -426,7 +472,7 @@ SlashCmdList.AUCTIONATOREZSYNC = function(msg)
         if AS.UI and AS.UI.ShowExport then
             AS.UI:ShowExport()
         elseif AS.Bridge and AS.Codec then
-            local recs = AS.Bridge:CollectSnapshot(0)
+            local recs = AS.Bridge:CollectSnapshot(0, nil, { todayOnly = true })
             local code = AS.Codec.ExportSnapshot(recs)
             AS:Print(string.format("Exported %d items (%d chars).", #recs, #code))
         end
