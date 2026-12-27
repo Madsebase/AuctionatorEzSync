@@ -1,5 +1,8 @@
 package-as: AuctionatorEzSync
 
+required-dependencies:
+  - auctionator
+
 move-folders:
   AuctionatorEzSync/AuctionatorEzSync: AuctionatorEzSync
 
