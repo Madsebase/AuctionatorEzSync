@@ -190,7 +190,7 @@ end
 ---------------------------------------------------------------------------
 local function populateExport(f)
     if not (AS.Bridge and AS.Codec) then return end
-    local recs = AS.Bridge:CollectSnapshot(0, nil, { todayOnly = true })
+    local recs = AS.Bridge:CollectSnapshot(0, nil, { todayOnly = true, limit = MAX_EXPORT_ITEMS })
     local total = #recs
     if total == 0 then
         f._edit:SetText("")
@@ -198,18 +198,13 @@ local function populateExport(f)
         f._status:SetText("No items scanned today to export.")
         return
     end
-    local toExport = recs
-    if total > MAX_EXPORT_ITEMS then
-        toExport = {}
-        for i = 1, MAX_EXPORT_ITEMS do toExport[i] = recs[i] end
-    end
-    local code = AS.Codec.ExportSnapshot(toExport)
+    local code = AS.Codec.ExportSnapshot(recs)
     f._edit:SetText(code)
     f._edit:HighlightText()
     f._edit:SetFocus()
     f._status:SetTextColor(0.45, 0.92, 0.56, 1)
-    if total > MAX_EXPORT_ITEMS then
-        f._status:SetText(string.format("Exported %d / %d today's items (%d chars).", MAX_EXPORT_ITEMS, total, #code))
+    if total >= MAX_EXPORT_ITEMS then
+        f._status:SetText(string.format("Exported %d today's items (limit reached, %d chars).", total, #code))
     else
         f._status:SetText(string.format("Exported %d today's items (%d chars).", total, #code))
     end
@@ -528,6 +523,8 @@ function UI:Create()
         local qi = AS.Transport:QueueInfo()
         if (qi.queued or 0) > 0 then
             AS.Transport:ClearQueue()
+        elseif AS.HasAsyncJob and AS:HasAsyncJob("push") then
+            return
         else
             AS.Transport:PushLocalSnapshot()
         end
@@ -917,9 +914,18 @@ function UI:Refresh()
     if f._pushBtn then
         if (q.queued or 0) > 0 then
             setBtnText(f._pushBtn, "Stop (" .. tostring(q.queued) .. ")")
+        elseif AS.HasAsyncJob and AS:HasAsyncJob("push") then
+            setBtnText(f._pushBtn, "Preparing...")
         else
             setBtnText(f._pushBtn, "Share Now")
         end
+    end
+
+    if self.activeTab == "map" then
+        if AS.MapUI and AS.MapUI.SyncPeers then
+            AS.MapUI:SyncPeers()
+        end
+        return
     end
 
     local peers = t and t:GetOnlinePeers() or {}
@@ -927,68 +933,71 @@ function UI:Refresh()
     local applied = b and b.appliedTotal or 0
     local myCount = b and b:GetDBItemCount() or 0
 
-    -- Live Activity cards
-    f._cardPeers._value:SetText(tostring(#peers))
-    f._cardPeers._sub:SetText("You: " .. AS.FmtCount(myCount) .. " items")
-    f._cardSynced._value:SetText(AS.FmtCount(applied))
-    f._cardSynced._sub:SetText("Shared: " .. AS.FmtCount(stats.itemsSent or 0))
-    local txPkts = stats.pricePktsSent or 0
-    local rxPkts = stats.pricePktsRecv or 0
-    local avg = txPkts > 0 and string.format("%s / msg", AS.FmtCount((stats.itemsSent or 0) / txPkts)) or "–"
-    f._cardPkts._value:SetText(txPkts .. " / " .. rxPkts)
-    f._cardPkts._sub:SetText("Avg " .. avg)
-    f._cardQueue._value:SetText(tostring(q.queued or 0))
-    f._cardQueue._sub:SetText((q.queued or 0) > 0 and "Sending..." or "Ready")
-    local pct = (q.batchTotal or 0) > 0 and math.max(0, math.min(1, (q.batchSent or 0) / q.batchTotal)) or 0
-    local maxW = f._barBg.GetWidth and f._barBg:GetWidth() or 100
-    if maxW <= 1 then maxW = 100 end
-    f._barFill:SetWidth(math.max(1, maxW * pct))
+    if self.activeTab == "live" then
+        -- Live Activity cards
+        f._cardPeers._value:SetText(tostring(#peers))
+        f._cardPeers._sub:SetText("You: " .. AS.FmtCount(myCount) .. " items")
+        f._cardSynced._value:SetText(AS.FmtCount(applied))
+        f._cardSynced._sub:SetText("Shared: " .. AS.FmtCount(stats.itemsSent or 0))
+        local txPkts = stats.pricePktsSent or 0
+        local rxPkts = stats.pricePktsRecv or 0
+        local avg = txPkts > 0 and string.format("%s / msg", AS.FmtCount((stats.itemsSent or 0) / txPkts)) or "–"
+        f._cardPkts._value:SetText(txPkts .. " / " .. rxPkts)
+        f._cardPkts._sub:SetText("Avg " .. avg)
+        f._cardQueue._value:SetText(tostring(q.queued or 0))
+        f._cardQueue._sub:SetText((q.queued or 0) > 0 and "Sending..." or "Ready")
+        local pct = (q.batchTotal or 0) > 0 and math.max(0, math.min(1, (q.batchSent or 0) / q.batchTotal)) or 0
+        local maxW = f._barBg.GetWidth and f._barBg:GetWidth() or 100
+        if maxW <= 1 then maxW = 100 end
+        f._barFill:SetWidth(math.max(1, maxW * pct))
 
-    -- Online allies list
-    local meName = AS:PlayerName()
-    local row1 = self.peerRows[1]
-    if row1 then
-        row1._dot:SetColorTexture(1.0, 0.82, 0.25, 1)
-        row1._name:SetText(meName .. " |cffc4ad7e(You)|r")
-        row1._meta:SetText(AS.FmtCount(myCount) .. " items")
-        row1:Show()
-    end
-    local maxPeerRows = self.visiblePeerRows or 12
-    for i = 2, MAX_PEER_ROWS do
-        local row = self.peerRows[i]
-        local p = (i <= maxPeerRows) and peers[i - 1] or nil
-        if p then
-            if p.via == "bnet" then
-                row._dot:SetColorTexture(0.68, 0.48, 1.0, 1)
+        -- Online allies list
+        local meName = AS:PlayerName()
+        local row1 = self.peerRows[1]
+        if row1 then
+            row1._dot:SetColorTexture(1.0, 0.82, 0.25, 1)
+            row1._name:SetText(meName .. " |cffc4ad7e(You)|r")
+            row1._meta:SetText(AS.FmtCount(myCount) .. " items")
+            row1:Show()
+        end
+        local maxPeerRows = self.visiblePeerRows or 12
+        for i = 2, MAX_PEER_ROWS do
+            local row = self.peerRows[i]
+            local p = (i <= maxPeerRows) and peers[i - 1] or nil
+            if p then
+                if p.via == "bnet" then
+                    row._dot:SetColorTexture(0.68, 0.48, 1.0, 1)
+                else
+                    row._dot:SetColorTexture(0.32, 0.88, 0.48, 1)
+                end
+                row._name:SetText(p.name)
+                local tag = p.via == "bnet" and "Battle.net" or "Channel"
+                local timeStr = p.lastDataAt and AS.ClockText(p.lastDataAt) or AS.RelAge(p.lastSeen)
+                row._meta:SetText(tag .. " · " .. timeStr)
+                row:Show()
             else
-                row._dot:SetColorTexture(0.32, 0.88, 0.48, 1)
+                row:Hide()
             end
-            row._name:SetText(p.name)
-            local tag = p.via == "bnet" and "Battle.net" or "Channel"
-            local timeStr = p.lastDataAt and AS.ClockText(p.lastDataAt) or AS.RelAge(p.lastSeen)
-            row._meta:SetText(tag .. " · " .. timeStr)
-            row:Show()
-        else
-            row:Hide()
         end
+
+        -- Dispatch log
+        local maxFeedRows = self.visibleFeedRows or 16
+        for i = 1, MAX_FEED_ROWS do
+            local line = self.feedRows[i]
+            local e = (i <= maxFeedRows) and AS.feed[i] or nil
+            if e then
+                local c = FEED_COLORS[e.kind] or FEED_COLORS.info
+                line:SetTextColor(c[1], c[2], c[3], 1)
+                line:SetText("|cff8c7e64" .. e.clock .. "|r " .. e.text)
+                line:Show()
+            else
+                line:Hide()
+            end
+        end
+        return
     end
 
-    -- Dispatch log
-    local maxFeedRows = self.visibleFeedRows or 16
-    for i = 1, MAX_FEED_ROWS do
-        local line = self.feedRows[i]
-        local e = (i <= maxFeedRows) and AS.feed[i] or nil
-        if e then
-            local c = FEED_COLORS[e.kind] or FEED_COLORS.info
-            line:SetTextColor(c[1], c[2], c[3], 1)
-            line:SetText("|cff8c7e64" .. e.clock .. "|r " .. e.text)
-            line:Show()
-        else
-            line:Hide()
-        end
-    end
-
-    -- Ledger & KPIs
+    -- Price Stats (kpi tab)
     local m = AS:Metrics() or {}
     local lifeSent = m.totalItemsSent or 0
     local lifeRecv = m.totalItemsRecv or 0
@@ -1066,10 +1075,6 @@ function UI:Refresh()
             row._itemID = nil
             row:Hide()
         end
-    end
-
-    if self.activeTab == "map" and AS.MapUI and AS.MapUI.SyncPeers then
-        AS.MapUI:SyncPeers()
     end
 end
 

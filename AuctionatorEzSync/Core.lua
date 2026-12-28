@@ -93,10 +93,11 @@ function AS:StepAsync(budgetMs)
         local ok, err = coroutine.resume(job.co, budgetEnd)
         activeBudget = nil
         if not ok then
-            table.remove(asyncJobs, 1)
+            if asyncJobs[1] == job then table.remove(asyncJobs, 1) end
+            if self.Bridge then self.Bridge.injecting = false end
             AS:Debug("async " .. tostring(job.key) .. ": " .. tostring(err))
         elseif coroutine.status(job.co) == "dead" then
-            table.remove(asyncJobs, 1)
+            if asyncJobs[1] == job then table.remove(asyncJobs, 1) end
         else
             break
         end
@@ -128,6 +129,13 @@ function AS:RunAsync(key, fn)
     local co = coroutine.create(fn)
     asyncJobs[#asyncJobs + 1] = { key = key, co = co }
     asyncFrame:Show()
+end
+
+function AS:HasAsyncJob(key)
+    for i = 1, #asyncJobs do
+        if asyncJobs[i].key == key then return true end
+    end
+    return false
 end
 
 local _, _, _, tocVersion = GetBuildInfo()
@@ -612,7 +620,11 @@ SlashCmdList.AUCTIONATOREZSYNC = function(msg)
     elseif cmd == "push" then
         if AS.Transport and AS.Transport.PushLocalSnapshot then
             local n, pkts = AS.Transport:PushLocalSnapshot()
-            AS:Print(string.format("Queued %d items in %d packets.", n or 0, pkts or 0))
+            if n == nil then
+                AS:Print("Preparing price snapshot to share...")
+            else
+                AS:Print(string.format("Queued %d items in %d packets.", n or 0, pkts or 0))
+            end
         end
     elseif cmd == "export" then
         if AS.UI and AS.UI.ShowExport then

@@ -2,7 +2,7 @@
 
 # Auctionator EzSync (Beta)
 
-Auctionator EzSync shares live Auctionator Auction House prices between players on **WoW: Forever** (`Interface: 16001`). When one person scans the AH or checks an item, everyone else using the addon gets those prices written directly into their own Auctionator database in the background.
+Auctionator EzSync shares live Auctionator Auction House prices between players on **WoW: Forever** (`Interface: 16001, 16002`). When one person scans the AH or checks an item, everyone else using the addon gets those prices written directly into their own Auctionator database in the background.
 
 This is an **active beta** built for testing with friends and guildmates. It requires **[Auctionator](https://www.curseforge.com/wow/addons/auctionator)**.
 
@@ -30,9 +30,9 @@ All packets stay inside documented Blizzard addon APIs (`C_BattleNet.SendGameDat
 - **Delta-only updates:** Rescans only broadcast items that actually moved more than 2%.
 - **Safety guards:** Pauses automatically at the neutral Blackwater AH (Booty Bay, Gadgetzan, Everlook), checks suspicious 4x price outliers for agreement between two distinct senders before accepting them, mutes repeat bad senders for 24 hours, and drops to half speed below 20 FPS.
 - **UI (`/ezsync`):** Movable, resizable, and scalable window with three tabs:
-  - **Leyline Web:** A lightweight rotating 3D globe showing online allies (capped at 20 Hz so it stays cheap to draw). Drag to spin, click an ally to sync.
-  - **Live Feed:** Online peers, queue progress bar, and live activity log.
-  - **Ledger & KPIs:** Lifetime sent/received totals, last scan and last receive summaries, and recent incoming prices with coin icons.
+  - **Sync Globe:** A lightweight rotating 3D globe showing online allies (capped at 20 Hz so it stays cheap to draw). Drag to spin, click an ally to sync.
+  - **Live Activity:** Online peers, queue progress bar, and live activity log.
+  - **Price Stats:** Lifetime sent/received totals, last scan and recent sync summaries, and recent incoming prices with coin icons.
 - **Backup export/import:** Clipboard `!AEZ1:` snapshot export with checksum for sharing prices outside the game.
 
 ## Installation

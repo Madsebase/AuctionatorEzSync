@@ -5,7 +5,7 @@
 - **Project ID:** `1898249`
 - **Game:** World of Warcraft
 - **Flavor / Version:** Forever (`1.60.1`, `1.60.2`)
-- **Release Channel:** Beta (`v0.7.5-beta.1`)
+- **Release Channel:** Release (`v0.7.6`)
 - **Primary Category:** Auction & Economy
 - **Required Dependency:** Auctionator (`6124`)
 - **License:** MIT
@@ -29,7 +29,7 @@ Stop running full AH scans all day to keep tooltips current. **Auctionator EzSyn
 
 Two-way automatic sync handles everything once you log in - peers compare compact 32-slice digests on login, when friends come online, and every 5 minutes in the background, transferring only what changed (over 1,500 items per Battle.net packet).
 
-**Requires:** [Auctionator](https://www.curseforge.com/wow/addons/auctionator) | **Status:** Beta (`v0.7.5`)
+**Requires:** [Auctionator](https://www.curseforge.com/wow/addons/auctionator) | **Version:** `v0.7.6`
 
 ![How Auctionator EzSync Works](https://raw.githubusercontent.com/Madsebase/AuctionatorEzSync/main/assets/cf-how-it-works.png)
 
@@ -40,7 +40,7 @@ Two-way automatic sync handles everything once you log in - peers compare compac
 ## Quick start
 1. Install **Auctionator** and **Auctionator EzSync**.
 2. Log in. Sync starts automatically in **Auto** mode (Battle.net first, then a hidden realm channel, then guild chat).
-3. Type `/ezsync` to open the **3D Brass Armillary Globe**, **Live Feed**, and **Ledger & KPIs** - or pick **Auto / BNet / Guild / Off**.
+3. Type `/ezsync` to open the **Sync Globe**, **Live Activity**, and **Price Stats** – or pick **Auto / Battle.net / Guild / Off**.
 
 ## Commands
 - `/ezsync` (or `/aez`) - Open or close the window

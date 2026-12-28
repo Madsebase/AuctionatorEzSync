@@ -10,9 +10,18 @@
 ### Improvements
 - **Eliminated frame stutters on large databases:** Heavy background work (checking your database, preparing updates, and saving incoming prices) is now spread gently across frames instead of running all at once, removing the sharp CPU spikes on 60k+ item databases.
 - **Improved background checks:** Unchanged databases are remembered instead of being re-scanned every few minutes.
+- **Smoother scans and open window:** Large Auctionator full scans and **Export** no longer freeze your game, **Share Now** shows *Preparing...* while getting prices ready, and only the open tab updates each second.
+- **Single-player sync on the globe:** Clicking an ally on the **Sync Globe** now syncs with that player instead of pinging everyone on your friends list.
 - **Simplified wording across the addon window:** Replaced technical labels and abbreviations (such as *TX/RX*, *pkts*, *Push DB*, *Ledger & KPIs*, and internal realm tags) with plain, readable labels (**Sync Globe**, **Live Activity**, **Price Stats**, **Share Now**, **Activity Log**, and **Battle.net**).
 
 ### Bug Fixes
+- **Fixed a bug where** fast multi-packet Battle.net transfers could drop earlier packets and lose prices.
+- **Fixed a bug where** one Battle.net friend logging off mid-transfer could block every other friend behind them in the queue.
+- **Fixed a bug where** Battle.net friends also in the hidden channel appeared twice and received duplicate updates.
+- **Fixed a bug where** clicking **Share Now** on an older scan could stamp stale prices as brand new.
+- **Fixed a bug where** switching to **Guild** or **Off** left old packets queued instead of stopping right away.
+- **Fixed a bug where** peer medallions on the back of the 3D globe drifted away from their connecting lines.
+- **Fixed a bug where** joining or reordering channels during restricted combat or dungeon moments could trigger chat errors, and muted players could still send updates over Battle.net.
 - **Fixed a bug where** the 3D globe footer showed *"Awaiting allies on Off... Drag globe to spin or click Ping Allies."* when price sharing was turned off – it now clearly states that price sharing is turned off (and shows clear status messages when paused or not in a guild), hides old peer dots while off, and disables **Ping Allies** until sharing is turned back on.
 
 ## v0.7.6

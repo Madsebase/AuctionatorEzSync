@@ -305,15 +305,8 @@ def make_peer(
     # Exact Auctionator DatabaseMixin mock matching installed Forever Auctionator
     auc_db_table = lua.table()
 
-    def db_set_price(_self, db_key, price, qty=1):
+    def py_record_set_price(db_key, price, qty=1):
         state["set_price_calls"].append((db_key, int(price), int(qty or 1)))
-        entry = auc_db_table[db_key]
-        if entry is None:
-            entry = lua.table(m=price, h=lua.table(), l=lua.table(), a=lua.table())
-            auc_db_table[db_key] = entry
-        entry.m = price
-        entry.h["1"] = price
-        entry.a["1"] = qty
 
     def db_process_scan(self, item_indexes, callback=None):
         # Simulate Auctionator's async SetPrice ticks inside ProcessScan
@@ -336,7 +329,7 @@ def make_peer(
 
         py_timer_after(0.1, finish)
 
-    g._py_db_set_price = db_set_price
+    g._py_record_set_price = py_record_set_price
     g._py_db_process_scan = db_process_scan
     g.Auctionator = lua.table(
         Constants=lua.table(SCAN_DAY_0=now_ts - 86400, IsForever=True),
@@ -344,7 +337,17 @@ def make_peer(
         Database=lua.table(db=auc_db_table),
     )
     lua.execute("""
-        Auctionator.Database.SetPrice = function(self, k, p, q) return _py_db_set_price(self, k, p, q) end
+        Auctionator.Database.SetPrice = function(self, k, p, q)
+            _py_record_set_price(k, p, q or 1)
+            local entry = self.db[k]
+            if not entry then
+                entry = { m = p, h = {}, l = {}, a = {} }
+                self.db[k] = entry
+            end
+            entry.m = p
+            entry.h["1"] = p
+            entry.a["1"] = q or 1
+        end
         Auctionator.Database.ProcessScan = function(self, idx, cb) return _py_db_process_scan(self, idx, cb) end
         Auctionator.Database.GetItemCount = function(self)
             local n = 0
@@ -1453,7 +1456,80 @@ def test_11_audit_fixes():
     peer_newer = to_lua_records(rot_p["lua"], [{"id": 321, "price": 9000, "qty": 1, "min": (own_ts + 120) // 60, "keyKind": 0, "keyExtra": None}])
     assert rot_p["ns"].Bridge.ApplyPeerRecords(rot_p["ns"].Bridge, "Other", peer_newer) == 0
 
-    print("  OK: All audit fixes (#1–#11) verified!")
+    # #13: 3 consecutive SendGameData fails for gid=101 drop 101's remaining packets & unblock gid=202
+    dead_gids = {101}
+    sent_to = []
+    q_p = make_peer("BNetUnblock", bnet_friends=[{"name": "DeadPal", "gameID": 101}, {"name": "LivePal", "gameID": 202}])
+    q_p["lua"].globals()._py_is_dead_gid = lambda gid: gid in dead_gids
+    q_p["lua"].globals()._py_record_sent = lambda gid: sent_to.append(gid)
+    q_p["lua"].execute("""
+        C_BattleNet.SendGameData = function(gid, pfx, txt)
+            if _py_is_dead_gid(gid) then return false end
+            _py_record_sent(gid)
+            return true
+        end
+    """)
+    q_p["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    q_p["fire_event"]("PLAYER_LOGIN")
+    q_p["ns"].Transport.ClearQueue(q_p["ns"].Transport)
+    q_p["ns"].Transport.bnetPeers[101] = q_p["lua"].table(name="DeadPal", enc="8bit", lastSeen=q_p["state"]["now"])
+    q_p["ns"].Transport.bnetPeers[202] = q_p["lua"].table(name="LivePal", enc="8bit", lastSeen=q_p["state"]["now"])
+    q_p["ns"].Transport.EnqueueBNet(q_p["ns"].Transport, 101, "P4,eld2,8,abc,r1,x", False)
+    q_p["ns"].Transport.EnqueueBNet(q_p["ns"].Transport, 101, "P4,eld2,8,abc,r2,x", False)
+    q_p["ns"].Transport.EnqueueBNet(q_p["ns"].Transport, 202, "P4,eld2,8,abc,r3,x", False)
+    for _ in range(3):
+        q_p["state"]["clock"] += 5.0
+        q_p["ns"].Transport.FlushBNetOne(q_p["ns"].Transport)
+    # After 3rd failure, both gid=101 packets are dropped and gid=202 sends immediately!
+    assert q_p["ns"].Transport.FlushBNetOne(q_p["ns"].Transport) is True
+    assert sent_to == [202], f"Expected gid=202 unblocked after gid=101 dropped, got {sent_to}"
+    assert q_p["ns"].Transport.QueueInfo(q_p["ns"].Transport).bnetQueued == 0
+
+    # #14: Name-Realm on CHANNEL merges with Battle.net Name (1 peer, 0 duplicate channel P4)
+    m_p = make_peer("Ez", surname="Bankin", bnet_friends=[{"name": "Robina Hoodie", "gameID": 202}])
+    m_p["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    m_p["fire_event"]("PLAYER_LOGIN")
+    m_p["run_timers"](4.0)
+    m_p["ns"].Transport.ClearQueue(m_p["ns"].Transport)
+    m_p["ns"].Transport.bnetPeers[202] = m_p["lua"].table(name="Robina Hoodie", enc="ascii", lastSeen=m_p["state"]["now"])
+    tag_mp = m_p["ns"].MarketTag(m_p["ns"])
+    m_p["deliver_bnet"](202, "AucEzSync", f"H1,{tag_mp},0.7.6,a,10,0,Robina Hoodie".encode("latin-1"))
+    m_p["deliver_bytes"]("Robina Hoodie-CAMWOWUS1Realm7PvP", "AucEzSync", f"H1,{tag_mp},0.7.6,a,10,0".encode("latin-1"), "CHANNEL", 5)
+    online_mp = m_p["ns"].Transport.GetOnlinePeers(m_p["ns"].Transport)
+    assert len(online_mp) == 1, f"Expected 1 merged peer for Name + Name-Realm, got {len(online_mp)}"
+    assert online_mp[1].bnetID == 202
+    m_p["state"]["sent_messages"].clear()
+    m_p["state"]["clock"] += 10.0
+    m_p["ns"].Transport.BroadcastScan(m_p["ns"].Transport, to_lua_records(m_p["lua"], make_records(5, seed=11, base_min=m_p["state"]["now"] // 60)), False)
+    m_p["ns"].Transport.FlushAll(m_p["ns"].Transport)
+    m_p["ns"].Transport.FlushBNetAll(m_p["ns"].Transport)
+    dup_ch = [msg for msg in m_p["state"]["sent_messages"] if msg[2] == "CHANNEL" and msg[1].startswith(b"P4,")]
+    assert len(dup_ch) == 0, f"Expected 0 duplicate CHANNEL P4 after Name-Realm merge, got {len(dup_ch)}"
+
+    # #15: Stale 10-hour-old same-day scan is NOT re-stamped as now by CollectSnapshot(0, ...)
+    st_p = make_peer("StaleCheck")
+    st_p["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    st_p["fire_event"]("PLAYER_LOGIN")
+    st_now = st_p["state"]["now"]
+    st_p["lua"].globals().Auctionator.Constants.SCAN_DAY_0 = st_now - 43200  # 12h ago -> same dayKey "0"
+    st_p["ns"].Metrics(st_p["ns"]).lastLocalScanAt = st_now - 36000  # 10h ago (> 6h MAX_AGE_SECONDS)
+    st_p["auc_db"]["55501"] = st_p["lua"].table(m=9000, h=st_p["lua"].table(**{"0": 9000}), l=st_p["lua"].table(), a=st_p["lua"].table(**{"0": 1}))
+    stale_snap = st_p["ns"].Bridge.CollectSnapshot(st_p["ns"].Bridge, 0, None, st_p["lua"].table(todayOnly=True))
+    assert len(stale_snap) == 0, f"10h-old same-day scan should NOT be re-stamped as fresh! got {len(stale_snap)}"
+
+    # #16: Switching Auto -> Guild clears bnetQueue and stops sending BNet packets
+    sw_p = make_peer("ModeSwitch", bnet_friends=[{"name": "Pal", "gameID": 202}])
+    sw_p["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    sw_p["fire_event"]("PLAYER_LOGIN")
+    sw_p["ns"].Transport.ClearQueue(sw_p["ns"].Transport)
+    sw_p["ns"].Transport.EnqueueBNet(sw_p["ns"].Transport, 202, "P4,eld2,8,abc,r1,x", False)
+    assert sw_p["ns"].Transport.QueueInfo(sw_p["ns"].Transport).bnetQueued == 1
+    sw_p["ns"].db.settings.mode = "guild"
+    sw_p["ns"].Fire(sw_p["ns"], "SETTINGS_CHANGED")
+    assert sw_p["ns"].Transport.QueueInfo(sw_p["ns"].Transport).bnetQueued == 0, "Switching to Guild must clear bnetQueue!"
+    assert sw_p["ns"].Transport.FlushBNetOne(sw_p["ns"].Transport) is False
+
+    print("  OK: All audit fixes (#1–#16) verified!")
 
 
 def test_12_auto_two_way_sync():
@@ -1653,19 +1729,25 @@ def test_13_zero_stutter_async_61k():
 
     # 3) PushLocalSnapshot (61.4k CollectSnapshot + SortAsync + zero-copy PackBitstreamP4)
     p["state"]["sent_messages"].clear()
-    ns.Transport.PushLocalSnapshot(ns.Transport)
+    pn, pp = ns.Transport.PushLocalSnapshot(ns.Transport)
+    assert pn is None and pp is None, f"Async PushLocalSnapshot should return (nil, nil), got ({pn}, {pp})"
     f_push, max_push = drain_async()
     assert len(ns.Transport.recentSyncs) >= 1, "recentSyncs should record outbound share!"
 
-    # 4) Inbound 2,365-item Battle.net batch (async ApplyPeerRecords + lastDataAt + recentSyncs)
-    rx_recs = to_lua_records(lua, make_records(2365, seed=99, base_min=p["state"]["now"] // 60))
-    ns.Bridge.ApplyPeerRecords(ns.Bridge, "Sacerdote Paccalode", rx_recs)
-    # Also simulate full inbound BNet packet handler populating lastDataAt + recentSyncs
+    # 4) Inbound multi-packet Battle.net burst (6,000 items -> >= 3 P4 packets, FIFO async, no drops!)
+    rx_recs = to_lua_records(lua, make_records(6000, seed=99, base_min=p["state"]["now"] // 60))
     pkts, _ = ns.Codec.PackBitstreamP4(rx_recs, ns.MarketTag(ns), "r99", "8bit", 3980)
-    p["deliver_bnet"](202, "AucEzSync", pkts[1].encode("latin-1"))
+    assert len(pkts) >= 3, f"Expected >= 3 BNet P4 packets for 6,000 items, got {len(pkts)}"
+    ns.Bridge.appliedTotal = 0
+    for i in range(1, len(pkts) + 1):
+        p["deliver_bnet"](202, "AucEzSync", pkts[i].encode("latin-1"))
     f_rx, max_rx = drain_async()
+    assert ns.Bridge.appliedTotal == 6000, f"Multi-packet async burst dropped items! applied={ns.Bridge.appliedTotal}/6000"
     peer_info = ns.Transport.peers["Sacerdote Paccalode"]
     assert peer_info is not None and peer_info.via == "bnet"
+    assert peer_info.lastDataAt is not None and peer_info.lastDataAt > 0, "Expected peer.lastDataAt set after inbound burst!"
+    has_in_sync = any(ns.Transport.recentSyncs[i].dir == "in" for i in range(1, len(ns.Transport.recentSyncs) + 1))
+    assert has_in_sync, "Expected inbound entry in recentSyncs!"
 
     # Verify persistent LastSyncAt() and /ezsync status output
     assert ns.LastSyncAt(ns) is not None, "LastSyncAt() should return timestamp after sync!"

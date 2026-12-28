@@ -88,9 +88,6 @@ local function readVarint(s, pos)
     end
 end
 
-Codec.WriteVarint = writeVarint
-Codec.ReadVarint = readVarint
-
 ---------------------------------------------------------------------------
 -- 16-bit floating-point price codec (P2 compact mode)
 -- 5-bit exponent (0..31) + 11-bit mantissa (0..2047)

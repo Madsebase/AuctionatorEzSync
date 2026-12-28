@@ -51,9 +51,10 @@ end
 
 -- Exact Auctionator.DatabaseMixin:ProcessScan input shape:
 -- itemIndexes[dbKey] = { { price = number, available = number }, ... }
-local function onHookedProcessScan(_, itemIndexes)
-    if Bridge.injecting or AS:IsNeutralAH() or type(itemIndexes) ~= "table" then return end
+local function processScanBody(itemIndexes)
     local recs = {}
+    local recKeys = {}
+    local nIter = 0
     for dbKey, listings in pairs(itemIndexes) do
         if type(dbKey) == "string" and type(listings) == "table" and #listings > 0 then
             local minPrice
@@ -73,9 +74,15 @@ local function onHookedProcessScan(_, itemIndexes)
             end
             if minPrice and minPrice > 0 and totalAvail > 0 then
                 local rec = recordLocal(dbKey, minPrice, totalAvail)
-                if rec then recs[#recs + 1] = rec end
+                if rec then
+                    local idx = #recs + 1
+                    recs[idx] = rec
+                    recKeys[idx] = dbKey
+                end
             end
         end
+        nIter = nIter + 1
+        if nIter % 400 == 0 then AS.MaybeYield() end
     end
 
     if #recs > 0 then
@@ -83,12 +90,13 @@ local function onHookedProcessScan(_, itemIndexes)
         local toBroadcast = {}
         for i = 1, #recs do
             local r = recs[i]
-            local dbKey = Codec.FormatDBKey(r.id, r.keyKind or 0, r.keyExtra)
+            local dbKey = recKeys[i]
             local prev = Bridge.lastBroadcastPrice[dbKey]
             if not prev or prev <= 0 or math.abs(r.price - prev) / prev > Bridge.DELTA_THRESHOLD then
                 toBroadcast[#toBroadcast + 1] = r
                 Bridge.lastBroadcastPrice[dbKey] = r.price
             end
+            if i % 400 == 0 then AS.MaybeYield() end
         end
 
         if #toBroadcast < #recs then
@@ -97,10 +105,6 @@ local function onHookedProcessScan(_, itemIndexes)
             AS:LogFeed(string.format("Scanned %s items.", AS.FmtCount(#recs)), "tx")
         end
 
-        local pkts = 0
-        if #toBroadcast > 0 and AS.Transport and AS.Transport.BroadcastScan then
-            pkts = AS.Transport:BroadcastScan(toBroadcast, isFull) or 0
-        end
         local m = AS:Metrics()
         if m then
             if isFull then
@@ -111,14 +115,44 @@ local function onHookedProcessScan(_, itemIndexes)
             m.lastScan = {
                 ts = now(),
                 items = #recs,
-                packets = pkts,
+                packets = 0,
                 enc = AS.Transport and AS.Transport:QueueInfo().activeEncoding or "ascii",
             }
+        end
+        if #toBroadcast > 0 and AS.Transport and AS.Transport.BroadcastScan then
+            local scanRec = m and m.lastScan
+            local pkts = AS.Transport:BroadcastScan(toBroadcast, isFull, nil, {
+                onDone = function(sentPkts)
+                    if scanRec then scanRec.packets = sentPkts or 0 end
+                    AS:Fire("STATS_UPDATED")
+                end,
+            }) or 0
+            if scanRec and pkts > 0 then
+                scanRec.packets = pkts
+            end
         end
         if AS.Transport and AS.Transport.InvalidateDigest then AS.Transport:InvalidateDigest() end
         Bridge.dbVersion = Bridge.dbVersion + 1
         AS:Fire("STATS_UPDATED")
     end
+end
+
+local function onHookedProcessScan(_, itemIndexes)
+    if Bridge.injecting or AS:IsNeutralAH() or type(itemIndexes) ~= "table" then return end
+    if AS.USE_ASYNC and not coroutine.running() then
+        local nCheck = 0
+        for _ in pairs(itemIndexes) do
+            nCheck = nCheck + 1
+            if nCheck > 200 then break end
+        end
+        if nCheck > 200 then
+            AS:RunAsync("scan", function()
+                processScanBody(itemIndexes)
+            end)
+            return
+        end
+    end
+    processScanBody(itemIndexes)
 end
 
 -- Captures live single-item AH lookups (Shopping / Selling tabs) and deduplicates ProcessScan ticks.
@@ -154,8 +188,14 @@ end
 
 function Bridge:GetDBItemCount()
     local t = now()
-    if self.lastDbCountVer == self.dbVersion and self.lastDbCountAt > 0 and (t - self.lastDbCountAt) < 60 then
-        return self.lastDbCount
+    if self.lastDbCountAt > 0 then
+        local age = t - self.lastDbCountAt
+        if self.lastDbCountVer == self.dbVersion and age < 60 then
+            return self.lastDbCount
+        end
+        if self.lastDbCount > 0 and age < 5 then
+            return self.lastDbCount
+        end
     end
     local Auc = AS.GetAuctionator()
     local count = 0
@@ -180,12 +220,14 @@ function Bridge:CollectSnapshot(sinceTs, maxAge, opts)
     opts = opts or {}
     local todayOnly = opts.todayOnly ~= false
     if opts.includeAll then todayOnly = false end
+    local limit = opts.limit
     maxAge = maxAge or AS.MAX_AGE_SECONDS
     local out = {}
     local seen = {}
     local nIter = 0
 
     for dbKey, meta in pairs(self.localMeta) do
+        if limit and #out >= limit then break end
         local age = t - (meta.ts or 0)
         if meta.ts and meta.ts >= sinceTs and age <= maxAge and meta.price and meta.price > 0 then
             local id, keyKind, keyExtra = Codec.ParseDBKey(dbKey)
@@ -201,32 +243,36 @@ function Bridge:CollectSnapshot(sinceTs, maxAge, opts)
                 }
             end
         end
-            nIter = nIter + 1
-            if nIter % 400 == 0 then AS.MaybeYield() end
+        nIter = nIter + 1
+        if nIter % 400 == 0 then AS.MaybeYield() end
     end
 
     -- Include raw Auctionator.Database.db entries (today's active items by default).
     local Auc = AS.GetAuctionator()
     local adb = Auc and Auc.Database and Auc.Database.db
     local m = AS:Metrics()
-    local knownTs = math.max((m and m.lastLocalScanAt) or 0, (m and m.lastRecv and m.lastRecv.ts) or 0)
+    local dayNum, dayKey = nil, nil
+    if Auc and Auc.Constants and Auc.Constants.SCAN_DAY_0 then
+        dayNum = math.floor((t - Auc.Constants.SCAN_DAY_0) / 86400)
+        dayKey = tostring(dayNum)
+    end
+    local knownTs = math.max((m and m.lastLocalScanAt) or 0, (m and type(m.lastRecv) == "table" and m.lastRecv.ts) or 0)
+    local knownDayNum = nil
+    if knownTs > 0 and Auc and Auc.Constants and Auc.Constants.SCAN_DAY_0 then
+        knownDayNum = math.floor((knownTs - Auc.Constants.SCAN_DAY_0) / 86400)
+    end
     local dbTs = nil
     if knownTs > 0 and knownTs <= t and (t - knownTs) <= maxAge then
         dbTs = knownTs
-    elseif sinceTs == 0 then
-        dbTs = t
-    elseif knownTs == 0 then
+    elseif knownTs == 0 or (dayNum ~= nil and knownDayNum ~= nil and knownDayNum < dayNum) then
         -- Auctionator has today's scan data from before EzSync recorded one (e.g. fresh install/alt)
-        dbTs = t - 600
+        dbTs = (sinceTs == 0) and t or (t - 600)
     end
     local includeDB = (sinceTs == 0) or (opts.includeDB == true)
-    if type(adb) == "table" and includeDB and dbTs and dbTs >= sinceTs and (t - dbTs) <= maxAge then
+    if type(adb) == "table" and includeDB and dbTs and dbTs >= sinceTs and (t - dbTs) <= maxAge and (not limit or #out < limit) then
         local fallbackMin = math.floor(dbTs / 60)
-        local dayKey = nil
-        if Auc.Constants and Auc.Constants.SCAN_DAY_0 then
-            dayKey = tostring(math.floor((t - Auc.Constants.SCAN_DAY_0) / 86400))
-        end
         for dbKey, entry in pairs(adb) do
+            if limit and #out >= limit then break end
             if not seen[dbKey] and type(entry) == "table" and type(entry.m) == "number" and entry.m > 0 then
                 local include = (not todayOnly) or (dayKey and type(entry.h) == "table" and entry.h[dayKey] ~= nil)
                 if include then
@@ -360,7 +406,6 @@ function Bridge:ApplyPeerRecords(sender, records)
         if m then
             m.totalItemsRecv = (m.totalItemsRecv or 0) + applied
         end
-        self.lastDbCountAt = 0
         if AS.Transport and AS.Transport.InvalidateDigest then AS.Transport:InvalidateDigest() end
         AS:Fire("STATS_UPDATED")
     end

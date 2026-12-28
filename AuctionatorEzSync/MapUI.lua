@@ -391,8 +391,7 @@ local function buildPeerPools(canvas)
             MapUI:FlashLink(p.name, 0.52, 0.76, 1.0, 1.3)
             MapUI:SpawnRipple(selfNode._x or 0, selfNode._y or 0, 0.52, 0.76, 1.0, 1.0)
             if AS.Transport then
-                AS.Transport:SendPresence(true)
-                AS.Transport:RequestSync()
+                AS.Transport:RequestSync(nil, p.bnetID)
             end
         end)
 
@@ -674,9 +673,9 @@ function MapUI:RenderSphere(dt)
             local scale = 0.78 + depth * 0.28
             local alpha = 0.44 + depth * 0.56
 
-            node:ClearAllPoints()
-            node:SetPoint("CENTER", canvas, "CENTER", x, y)
             if node.SetScale then node:SetScale(scale) end
+            node:ClearAllPoints()
+            node:SetPoint("CENTER", canvas, "CENTER", x / scale, y / scale)
             if node.SetAlpha then node:SetAlpha(alpha) end
             if node.SetFrameLevel then
                 node:SetFrameLevel(z >= 0 and (baseLvl + 6) or (baseLvl + 1))
