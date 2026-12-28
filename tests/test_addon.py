@@ -1178,7 +1178,7 @@ def test_10_v07_bnet_probe_cascade_and_3d_globe():
     ns.db.settings.mode = "bnet"
     ns.Fire(ns, "SETTINGS_CHANGED")
     lbl_b, _ = ns.Transport.StatusLabel(ns.Transport)
-    assert "BNet" in lbl_b and ns.Transport.channelID is None
+    assert "Battle.net" in lbl_b and ns.Transport.channelID is None
     ns.db.settings.mode = "guild"
     ns.Fire(ns, "SETTINGS_CHANGED")
     lbl_g, _ = ns.Transport.StatusLabel(ns.Transport)
@@ -1597,6 +1597,92 @@ def test_12_auto_two_way_sync():
     print("  OK: Zero-click post-reload sync, quantized digest convergence, reverse login, 2-way merge & dedup verified!")
 
 
+def test_13_zero_stutter_async_61k():
+    print("[Test 13] Zero-stutter frame-budgeted async sync & UI data timestamps (61.4k items)...")
+    import time as _time
+    p = make_peer("Async61k", bnet_friends=[{"name": "Sacerdote Paccalode", "gameID": 202}])
+    lua = p["lua"]
+    lua.globals()._py_prof_now = lambda: _time.perf_counter() * 1000.0
+    lua.execute("function debugprofilestop() return _py_prof_now() end")
+    p["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    p["fire_event"]("PLAYER_LOGIN")
+    ns = p["ns"]
+    ns.USE_ASYNC = True
+    ns.Metrics(ns).lastLocalScanAt = p["state"]["now"] - 600
+    ns.Transport.bnetPeers[202] = lua.table(name="Sacerdote Paccalode", enc="8bit", lastSeen=p["state"]["now"])
+
+    lua.execute("""
+        function _seed61k_t13()
+            local db = Auctionator.Database.db
+            for id = 1000, 15999 do
+                db[tostring(id)] = { m = (id * 37) % 500000 + 100, h = { ["1"] = 1000 }, l = {}, a = { ["1"] = 2 } }
+            end
+            for id = 20000, 23314 do
+                for suf = 1, 14 do
+                    db["gr:" .. id .. ":" .. suf] = { m = ((id + suf) * 53) % 800000 + 500, h = { ["1"] = 1000 }, l = {}, a = { ["1"] = 1 } }
+                end
+            end
+        end
+    """)
+    lua.globals()._seed61k_t13()
+
+    def drain_async(max_frames=1200):
+        max_ms = 0.0
+        frames = 0
+        while frames < max_frames:
+            t0 = _time.perf_counter() * 1000.0
+            rem = ns.StepAsync(ns, 3.0)
+            dt = (_time.perf_counter() * 1000.0) - t0
+            if dt > max_ms:
+                max_ms = dt
+            frames += 1
+            if rem == 0:
+                break
+        return frames, max_ms
+
+    # 1) Cold RequestSync (61.4k digest build, unsorted)
+    t0 = _time.perf_counter() * 1000.0
+    ns.Transport.RequestSync(ns.Transport)
+    call_ms = (_time.perf_counter() * 1000.0) - t0
+    f_dig, max_dig = drain_async()
+    # 2) Cached 5-min drift check (must hit persistent digestCache in < 1 ms!)
+    t1 = _time.perf_counter() * 1000.0
+    ns.Transport.RequestSync(ns.Transport)
+    cached_ms = (_time.perf_counter() * 1000.0) - t1
+    assert cached_ms < 2.0, f"Cached RequestSync took {cached_ms:.2f} ms!"
+
+    # 3) PushLocalSnapshot (61.4k CollectSnapshot + SortAsync + zero-copy PackBitstreamP4)
+    p["state"]["sent_messages"].clear()
+    ns.Transport.PushLocalSnapshot(ns.Transport)
+    f_push, max_push = drain_async()
+    assert len(ns.Transport.recentSyncs) >= 1, "recentSyncs should record outbound share!"
+
+    # 4) Inbound 2,365-item Battle.net batch (async ApplyPeerRecords + lastDataAt + recentSyncs)
+    rx_recs = to_lua_records(lua, make_records(2365, seed=99, base_min=p["state"]["now"] // 60))
+    ns.Bridge.ApplyPeerRecords(ns.Bridge, "Sacerdote Paccalode", rx_recs)
+    # Also simulate full inbound BNet packet handler populating lastDataAt + recentSyncs
+    pkts, _ = ns.Codec.PackBitstreamP4(rx_recs, ns.MarketTag(ns), "r99", "8bit", 3980)
+    p["deliver_bnet"](202, "AucEzSync", pkts[1].encode("latin-1"))
+    f_rx, max_rx = drain_async()
+    peer_info = ns.Transport.peers["Sacerdote Paccalode"]
+    assert peer_info is not None and peer_info.via == "bnet"
+
+    # Smoke-render all 3 renamed tabs (Sync Globe / Live Activity / Price Stats)
+    ns.UI.Show(ns.UI)
+    ns.UI.SelectTab(ns.UI, "live")
+    ns.UI.SelectTab(ns.UI, "kpi")
+    ns.UI.Refresh(ns.UI)
+    ns.UI.SelectTab(ns.UI, "map")
+
+    print(f"  Async 61.4k digest : call={call_ms:.2f}ms, {f_dig} frames, max={max_dig:.2f}ms | cached={cached_ms:.3f}ms")
+    print(f"  Async 61.4k push   : {f_push} frames, max={max_push:.2f}ms | recentSyncs={len(ns.Transport.recentSyncs)}")
+    print(f"  Async BNet rx pkt  : {f_rx} frames, max={max_rx:.2f}ms")
+    assert max_dig < 25.0 and max_push < 25.0 and max_rx < 25.0, (
+        f"Frame spike too high! dig={max_dig:.1f}ms push={max_push:.1f}ms rx={max_rx:.1f}ms"
+    )
+    print("  OK: 61.4k async time-slicing, persistent digest cache, recentSyncs & clean UI verified!")
+
+
 def main():
     test_1_codec_fuzz()
     test_2_two_peer_process_scan_presence_and_kpi()
@@ -1610,7 +1696,8 @@ def main():
     test_10_v07_bnet_probe_cascade_and_3d_globe()
     test_11_audit_fixes()
     test_12_auto_two_way_sync()
-    print("\nALL 12 TESTS PASSED.")
+    test_13_zero_stutter_async_61k()
+    print("\nALL 13 TESTS PASSED.")
 
 
 if __name__ == "__main__":

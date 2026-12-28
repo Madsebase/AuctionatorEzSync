@@ -11,7 +11,9 @@ local Bridge = {
     appliedTotal = 0,
     sessionScans = 0,
     recentPrices = {},      -- newest first, max 25
+    dbVersion = 0,
     lastDbCount = 0,
+    lastDbCountVer = -1,
     lastDbCountAt = 0,
 }
 AS.Bridge = Bridge
@@ -33,6 +35,7 @@ local function recordLocal(dbKey, price, qty)
     local floorPrice = math.floor(price)
     local q = (type(qty) == "number" and qty >= 1) and math.floor(qty) or 1
     Bridge.localMeta[dbKey] = { ts = ts, own = true, price = floorPrice, qty = q }
+    Bridge.dbVersion = Bridge.dbVersion + 1
     if AS.Transport and AS.Transport.OnOwnPrice then
         AS.Transport:OnOwnPrice(dbKey, floorPrice, ts)
     end
@@ -89,9 +92,9 @@ local function onHookedProcessScan(_, itemIndexes)
         end
 
         if #toBroadcast < #recs then
-            AS:LogFeed(string.format("Captured scan (%d items; %d changed).", #recs, #toBroadcast), "tx")
+            AS:LogFeed(string.format("Scanned %s items (%s changed).", AS.FmtCount(#recs), AS.FmtCount(#toBroadcast)), "tx")
         else
-            AS:LogFeed(string.format("Captured Auctionator scan (%d items).", #recs), "tx")
+            AS:LogFeed(string.format("Scanned %s items.", AS.FmtCount(#recs)), "tx")
         end
 
         local pkts = 0
@@ -113,6 +116,7 @@ local function onHookedProcessScan(_, itemIndexes)
             }
         end
         if AS.Transport and AS.Transport.InvalidateDigest then AS.Transport:InvalidateDigest() end
+        Bridge.dbVersion = Bridge.dbVersion + 1
         AS:Fire("STATS_UPDATED")
     end
 end
@@ -145,12 +149,12 @@ function Bridge:Attach()
             pcall(hooksecurefunc, Auc.Database, "SetPrice", onHookedSetPrice)
         end
     end
-    AS:LogFeed("Hooked Auctionator database.", "info")
+    AS:Debug("Hooked Auctionator database.")
 end
 
 function Bridge:GetDBItemCount()
     local t = now()
-    if self.lastDbCountAt > 0 and (t - self.lastDbCountAt) < 10 then
+    if self.lastDbCountVer == self.dbVersion and self.lastDbCountAt > 0 and (t - self.lastDbCountAt) < 60 then
         return self.lastDbCount
     end
     local Auc = AS.GetAuctionator()
@@ -162,12 +166,13 @@ function Bridge:GetDBItemCount()
         for _ in pairs(Auc.Database.db) do count = count + 1 end
     end
     self.lastDbCount = count
+    self.lastDbCountVer = self.dbVersion
     self.lastDbCountAt = t
     return count
 end
 
 ---------------------------------------------------------------------------
--- Collect snapshot for sync replies, Push DB, and Export
+-- Collect snapshot for sync replies, Share Now, and Export
 ---------------------------------------------------------------------------
 function Bridge:CollectSnapshot(sinceTs, maxAge, opts)
     local t = now()
@@ -178,6 +183,7 @@ function Bridge:CollectSnapshot(sinceTs, maxAge, opts)
     maxAge = maxAge or AS.MAX_AGE_SECONDS
     local out = {}
     local seen = {}
+    local nIter = 0
 
     for dbKey, meta in pairs(self.localMeta) do
         local age = t - (meta.ts or 0)
@@ -195,6 +201,8 @@ function Bridge:CollectSnapshot(sinceTs, maxAge, opts)
                 }
             end
         end
+            nIter = nIter + 1
+            if nIter % 400 == 0 then AS.MaybeYield() end
     end
 
     -- Include raw Auctionator.Database.db entries (today's active items by default).
@@ -236,18 +244,27 @@ function Bridge:CollectSnapshot(sinceTs, maxAge, opts)
                     end
                 end
             end
+            nIter = nIter + 1
+            if nIter % 400 == 0 then AS.MaybeYield() end
         end
     end
 
-    -- Base items (keyKind == 0) first, then gr:/g: variants, sorted by ID inside each group.
-    table.sort(out, function(a, b)
-        local aBase = (a.keyKind or 0) == 0 and 0 or 1
-        local bBase = (b.keyKind or 0) == 0 and 0 or 1
-        if aBase ~= bBase then return aBase < bBase end
-        if a.id ~= b.id then return a.id < b.id end
-        if (a.keyKind or 0) ~= (b.keyKind or 0) then return (a.keyKind or 0) < (b.keyKind or 0) end
-        return (a.keyExtra or 0) < (b.keyExtra or 0)
-    end)
+    if not opts.unsorted then
+        -- Base items (keyKind == 0) first, then gr:/g: variants, sorted by ID inside each group.
+        local function cmp(a, b)
+            local aBase = (a.keyKind or 0) == 0 and 0 or 1
+            local bBase = (b.keyKind or 0) == 0 and 0 or 1
+            if aBase ~= bBase then return aBase < bBase end
+            if a.id ~= b.id then return a.id < b.id end
+            if (a.keyKind or 0) ~= (b.keyKind or 0) then return (a.keyKind or 0) < (b.keyKind or 0) end
+            return (a.keyExtra or 0) < (b.keyExtra or 0)
+        end
+        if AS.SortAsync then
+            AS.SortAsync(out, cmp)
+        else
+            table.sort(out, cmp)
+        end
+    end
 
     return out
 end
@@ -268,62 +285,77 @@ function Bridge:ApplyPeerRecords(sender, records)
     local t = now()
     local maxAge = AS.MAX_AGE_SECONDS
     local applied = 0
+    local batchRecent = {}
 
     self.injecting = true
-    local ok, err = pcall(function()
-        for i = 1, #records do
-            local r = records[i]
-            if type(r) == "table" and r.id and r.price and r.price > 0 then
-                local ts = (r.min or math.floor(t / 60)) * 60
-                if ts <= (t + 600) and (t - ts) <= maxAge then
-                    if ts > t then ts = t end
-                    local dbKey = Codec.FormatDBKey(r.id, r.keyKind or 0, r.keyExtra)
-                    local meta = self.localMeta[dbKey]
-                    local accept = true
-                    if meta then
-                        if meta.own and ts <= (meta.ts + OWN_GRACE_SECONDS) then
-                            accept = false
-                        elseif not meta.own and ts <= meta.ts then
-                            accept = false
-                        end
+    local nRecs = #records
+    for i = 1, nRecs do
+        local r = records[i]
+        if type(r) == "table" and r.id and r.price and r.price > 0 then
+            local ts = (r.min or math.floor(t / 60)) * 60
+            if ts <= (t + 600) and (t - ts) <= maxAge then
+                if ts > t then ts = t end
+                local dbKey = Codec.FormatDBKey(r.id, r.keyKind or 0, r.keyExtra)
+                local meta = self.localMeta[dbKey]
+                local accept = true
+                if meta then
+                    if meta.own and ts <= (meta.ts + OWN_GRACE_SECONDS) then
+                        accept = false
+                    elseif not meta.own and ts <= meta.ts then
+                        accept = false
                     end
+                end
 
-                    if accept and AS.Transport and AS.Transport.CheckPrice then
-                        accept = AS.Transport:CheckPrice(dbKey, r.price, ts, sender)
-                    end
+                if accept and AS.Transport and AS.Transport.CheckPrice then
+                    accept = AS.Transport:CheckPrice(dbKey, r.price, ts, sender)
+                end
 
-                    if accept then
-                        local qty = (r.qty and r.qty >= 1) and math.floor(r.qty) or 1
-                        local okSet = pcall(adb.SetPrice, adb, dbKey, r.price, qty)
-                        if okSet then
-                            self.localMeta[dbKey] = { ts = ts, own = false, price = r.price, qty = qty }
-                            table.insert(self.recentPrices, 1, {
-                                dbKey = dbKey,
-                                id = r.id,
-                                keyKind = r.keyKind or 0,
-                                keyExtra = r.keyExtra,
-                                price = r.price,
-                                qty = qty,
-                                sender = sender,
-                                ts = t,
-                            })
-                            while #self.recentPrices > MAX_RECENT_PRICES do
-                                table.remove(self.recentPrices)
-                            end
-                            applied = applied + 1
-                        end
+                if accept then
+                    local qty = (r.qty and r.qty >= 1) and math.floor(r.qty) or 1
+                    local okSet = pcall(adb.SetPrice, adb, dbKey, r.price, qty)
+                    if okSet then
+                        self.localMeta[dbKey] = { ts = ts, own = false, price = r.price, qty = qty }
+                        applied = applied + 1
+                        -- Only retain the last MAX_RECENT_PRICES items from this batch (avoids O(n*25) shifts).
+                        local slot = ((applied - 1) % MAX_RECENT_PRICES) + 1
+                        batchRecent[slot] = {
+                            dbKey = dbKey,
+                            id = r.id,
+                            keyKind = r.keyKind or 0,
+                            keyExtra = r.keyExtra,
+                            price = r.price,
+                            qty = qty,
+                            sender = sender,
+                            ts = t,
+                        }
                     end
                 end
             end
         end
-    end)
+        if i % 150 == 0 then
+            self.injecting = false
+            AS.MaybeYield()
+            self.injecting = true
+        end
+    end
     self.injecting = false
 
-    if not ok then
-        AS:Debug("ApplyPeerRecords error: " .. tostring(err))
-    end
     if applied > 0 then
+        local keepN = math.min(applied, MAX_RECENT_PRICES)
+        local merged = {}
+        for k = 0, keepN - 1 do
+            local idx = ((applied - 1 - k) % MAX_RECENT_PRICES) + 1
+            merged[#merged + 1] = batchRecent[idx]
+        end
+        local oldIdx = 1
+        while #merged < MAX_RECENT_PRICES and self.recentPrices[oldIdx] do
+            merged[#merged + 1] = self.recentPrices[oldIdx]
+            oldIdx = oldIdx + 1
+        end
+        self.recentPrices = merged
+
         self.appliedTotal = self.appliedTotal + applied
+        self.dbVersion = self.dbVersion + 1
         local m = AS:Metrics()
         if m then
             m.totalItemsRecv = (m.totalItemsRecv or 0) + applied

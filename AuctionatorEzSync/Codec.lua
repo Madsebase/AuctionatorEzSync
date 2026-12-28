@@ -291,18 +291,41 @@ end
 --   "gr:12345:15"  -> id=12345, keyKind=1, keyExtra=15  (Forever suffix)
 --   "g:12345:60"   -> id=12345, keyKind=2, keyExtra=60  (ilvl gear)
 ---------------------------------------------------------------------------
+local function parseUint(s, startPos)
+    local len = #s
+    if startPos > len then return nil end
+    local n = 0
+    for i = startPos, len do
+        local b = byte(s, i)
+        if b < 48 or b > 57 then return nil end
+        n = n * 10 + (b - 48)
+    end
+    return n
+end
+
 function Codec.ParseDBKey(dbKey)
     if type(dbKey) ~= "string" then return nil end
-    if dbKey:match("^%d+$") then
-        return tonumber(dbKey), Codec.KEY_PLAIN, nil
-    end
-    local idSuf, suf = dbKey:match("^gr:(%d+):(%d+)$")
-    if idSuf then
-        return tonumber(idSuf), Codec.KEY_SUFFIX, tonumber(suf)
-    end
-    local idLvl, lvl = dbKey:match("^g:(%d+):(%d+)$")
-    if idLvl then
-        return tonumber(idLvl), Codec.KEY_ILVL, tonumber(lvl)
+    local b1 = byte(dbKey, 1)
+    if not b1 then return nil end
+    if b1 >= 48 and b1 <= 57 then
+        local n = parseUint(dbKey, 1)
+        if n then return n, Codec.KEY_PLAIN, nil end
+        return nil
+    elseif b1 == 103 then -- 'g'
+        local b2 = byte(dbKey, 2)
+        if b2 == 114 and byte(dbKey, 3) == 58 then -- "gr:"
+            local sep = dbKey:find(":", 4, true)
+            if not sep or sep == 4 then return nil end
+            local id = parseUint(dbKey:sub(4, sep - 1), 1)
+            local suf = parseUint(dbKey, sep + 1)
+            if id and suf then return id, Codec.KEY_SUFFIX, suf end
+        elseif b2 == 58 then -- "g:"
+            local sep = dbKey:find(":", 3, true)
+            if not sep or sep == 3 then return nil end
+            local id = parseUint(dbKey:sub(3, sep - 1), 1)
+            local lvl = parseUint(dbKey, sep + 1)
+            if id and lvl then return id, Codec.KEY_ILVL, lvl end
+        end
     end
     return nil
 end
@@ -483,12 +506,18 @@ local function normalizeAndSort(records)
                 keyExtra = ke,
             }
         end
+        if i % 400 == 0 then AS.MaybeYield() end
     end
-    sort(clean, function(a, b)
+    local function cmp(a, b)
         if a.id ~= b.id then return a.id < b.id end
         if a.keyKind ~= b.keyKind then return a.keyKind < b.keyKind end
         return (a.keyExtra or 0) < (b.keyExtra or 0)
-    end)
+    end
+    if AS.SortAsync then
+        AS.SortAsync(clean, cmp)
+    else
+        sort(clean, cmp)
+    end
     return clean
 end
 
@@ -646,6 +675,7 @@ local function refinePacketCount(count, maxAllowed, maxLen, buildPkt)
         local bestCnt, bestPkt = 1, nil
         while lo <= hi do
             local mid = floor((lo + hi) / 2)
+            AS.MaybeYield()
             local tryPkt = buildPkt(mid)
             if #tryPkt <= maxLen then
                 bestCnt, bestPkt = mid, tryPkt
@@ -667,6 +697,7 @@ local function refinePacketCount(count, maxAllowed, maxLen, buildPkt)
         while lo <= hi and steps < maxSteps do
             steps = steps + 1
             local mid = floor((lo + hi) / 2)
+            AS.MaybeYield()
             local tryPkt = buildPkt(mid)
             if #tryPkt <= maxLen then
                 count, pkt = mid, tryPkt
@@ -750,6 +781,7 @@ local function encodeP4GrSlice(sorted, startIdx, count, kId, kSuf, kDp, useDelta
             w.writeGolombRice(suf, kSuf)
             w.writeBits(c, 12)
         end
+        if i % 256 == 0 then AS.MaybeYield() end
         prevId = id
         prevSuf = suf
         prevCode = c
@@ -765,6 +797,7 @@ local function packP4Plain(plainRecs, tag, rid, encoding, maxLen)
     local codes = {}
     for i = 1, total do
         codes[i] = Codec.EncodePrice12(plainRecs[i].price)
+        if i % 256 == 0 then AS.MaybeYield() end
     end
     local idx = 1
     while idx <= total do
@@ -824,6 +857,7 @@ local function packP4Plain(plainRecs, tag, rid, encoding, maxLen)
         else
             idx = idx + 1
         end
+        AS.MaybeYield()
     end
     return packets
 end
@@ -836,6 +870,7 @@ local function packP4Gr(grRecs, tag, rid, encoding, maxLen)
     local codes = {}
     for i = 1, n do
         codes[i] = Codec.EncodePrice12(grRecs[i].price)
+        if i % 256 == 0 then AS.MaybeYield() end
     end
 
     local idx = 1
@@ -948,18 +983,19 @@ local function packP4Gr(grRecs, tag, rid, encoding, maxLen)
         else
             idx = idx + 1
         end
+        AS.MaybeYield()
     end
     return packets
 end
 
 -- Unified P4 bitstream packer: plain items (Mode 0), grouped Forever gr: gear (Mode 1), P2 fallback.
-function Codec.PackBitstreamP4(records, tag, rid, encoding, maxLen)
+function Codec.PackBitstreamP4(records, tag, rid, encoding, maxLen, opts)
     maxLen = maxLen or Codec.MAX_PACKET_LEN
     encoding = encoding == "8bit" and "8bit" or "ascii"
     tag = tostring(tag or "0000")
     rid = tostring(rid or "0")
 
-    local sorted = normalizeAndSort(records)
+    local sorted = (opts and opts.alreadySorted) and records or normalizeAndSort(records)
     local plainRecs, grRecs, fallbackRecs = {}, {}, {}
     for i = 1, #sorted do
         local r = sorted[i]
@@ -971,6 +1007,7 @@ function Codec.PackBitstreamP4(records, tag, rid, encoding, maxLen)
         else
             fallbackRecs[#fallbackRecs + 1] = r
         end
+        if i % 400 == 0 then AS.MaybeYield() end
     end
 
     local packets = {}

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### New Features
+- **Added latest data timestamps per player:** The **Online Allies** list and the globe tooltip now show the exact time of the most recent prices received from each person.
+- **Added a Recent Syncs card on Price Stats:** See the latest incoming and outgoing price syncs at a glance, grouped cleanly with timestamps, player names, item counts, and connection type.
+
+### Improvements
+- **Eliminated frame stutters on large databases:** Heavy background work (checking your database, preparing updates, and saving incoming prices) is now spread gently across frames instead of running all at once, removing the sharp CPU spikes on 60k+ item databases.
+- **Improved background checks:** Unchanged databases are remembered instead of being re-scanned every few minutes.
+- **Simplified wording across the addon window:** Replaced technical labels and abbreviations (such as *TX/RX*, *pkts*, *Push DB*, *Ledger & KPIs*, and internal realm tags) with plain, readable labels (**Sync Globe**, **Live Activity**, **Price Stats**, **Share Now**, **Activity Log**, and **Battle.net**).
+
 ### Bug Fixes
 - **Fixed a bug where** the 3D globe footer showed *"Awaiting allies on Off... Drag globe to spin or click Ping Allies."* when price sharing was turned off – it now clearly states that price sharing is turned off (and shows clear status messages when paused or not in a guild), hides old peer dots while off, and disables **Ping Allies** until sharing is turned back on.
 

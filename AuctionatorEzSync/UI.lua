@@ -379,12 +379,13 @@ function UI:Reflow()
         f._peersPane:SetWidth(pw)
     end
 
-    if f._scanCard and f._recvCard then
-        local dw = math.floor((innerW - 8) / 2)
-        f._scanCard:SetWidth(dw)
-        f._recvCard:SetWidth(dw)
-        f._recvCard:ClearAllPoints()
-        f._recvCard:SetPoint("TOPLEFT", f._scanCard, "TOPRIGHT", 8, 0)
+    if f._scanCard and f._syncsCard then
+        local sw = math.floor((innerW - 8) * 0.42)
+        local rw = (innerW - 8) - sw
+        f._scanCard:SetWidth(sw)
+        f._syncsCard:SetWidth(rw)
+        f._syncsCard:ClearAllPoints()
+        f._syncsCard:SetPoint("TOPLEFT", f._scanCard, "TOPRIGHT", 8, 0)
     end
 
     local livePaneH = math.max(80, h - 194)
@@ -392,7 +393,7 @@ function UI:Reflow()
     self.visiblePeerRows = math.max(3, math.min(MAX_PEER_ROWS, math.floor((livePaneH - 36) / 21)))
 
     if f._pricePane then
-        local pricePaneH = math.max(100, h - 268)
+        local pricePaneH = math.max(100, h - 286)
         self.visiblePriceRows = math.max(4, math.min(MAX_PRICE_ROWS, math.floor((pricePaneH - 49) / 19)))
     end
 
@@ -482,7 +483,7 @@ function UI:Create()
     end)
     modeAuto:SetPoint("TOPLEFT", 14, 0)
 
-    local modeBnet = makeBtn(body, "BNet", 44, 22, function()
+    local modeBnet = makeBtn(body, "Battle.net", 64, 22, function()
         AS.db.settings.mode = "bnet"
         AS:Fire("SETTINGS_CHANGED")
     end)
@@ -522,7 +523,7 @@ function UI:Create()
     local expBtn = makeBtn(body, "Export", 54, 22, function() UI:ShowExport() end)
     expBtn:SetPoint("RIGHT", scaleMinus, "LEFT", -8, 0)
 
-    local pushBtn = makeBtn(body, "Push DB", 76, 22, function()
+    local pushBtn = makeBtn(body, "Share Now", 74, 22, function()
         if not AS.Transport then return end
         local qi = AS.Transport:QueueInfo()
         if (qi.queued or 0) > 0 then
@@ -580,9 +581,9 @@ function UI:Create()
     f._pageLive = pageLive
 
     local cPeers = makeCard(pageLive, "ONLINE ALLIES")
-    local cSynced = makeCard(pageLive, "ITEMS SYNCED")
-    local cPkts = makeCard(pageLive, "PACKETS (TX/RX)")
-    local cQueue = makeCard(pageLive, "TX QUEUE")
+    local cSynced = makeCard(pageLive, "PRICES RECEIVED")
+    local cPkts = makeCard(pageLive, "SENT / RECEIVED")
+    local cQueue = makeCard(pageLive, "SENDING QUEUE")
     f._cardPeers, f._cardSynced, f._cardPkts, f._cardQueue = cPeers, cSynced, cPkts, cQueue
     f._liveCards = { cPeers, cSynced, cPkts, cQueue }
 
@@ -647,7 +648,7 @@ function UI:Create()
 
     local feedHdr = feedPane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     feedHdr:SetPoint("TOPLEFT", 10, -9)
-    feedHdr:SetText("DISPATCH LOG")
+    feedHdr:SetText("ACTIVITY LOG")
 
     for i = 1, MAX_FEED_ROWS do
         local line = feedPane:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
@@ -667,15 +668,15 @@ function UI:Create()
     pageKpi:Hide()
     f._pageKpi = pageKpi
 
-    local kSent = makeCard(pageKpi, "ITEMS SENT")
-    local kRecv = makeCard(pageKpi, "ITEMS RECEIVED")
-    local kScans = makeCard(pageKpi, "LOCAL FULL SCANS")
-    local kDensity = makeCard(pageKpi, "PACKING DENSITY")
+    local kSent = makeCard(pageKpi, "PRICES SHARED")
+    local kRecv = makeCard(pageKpi, "PRICES RECEIVED")
+    local kScans = makeCard(pageKpi, "FULL SCANS")
+    local kDensity = makeCard(pageKpi, "AVG PER MESSAGE")
     f._kpiSent, f._kpiRecv, f._kpiScans, f._kpiDensity = kSent, kRecv, kScans, kDensity
     f._kpiCards = { kSent, kRecv, kScans, kDensity }
 
     local scanCard = CreateFrame("Frame", nil, pageKpi, BACKDROP_TEMPLATE)
-    scanCard:SetSize(288, 66)
+    scanCard:SetSize(248, 84)
     scanCard:SetPoint("TOPLEFT", 14, -64)
     if scanCard.SetClipsChildren then scanCard:SetClipsChildren(true) end
     leatherBox(scanCard, 0.90, 0.62, 0.49, 0.26)
@@ -694,33 +695,38 @@ function UI:Create()
     if scanLine2.SetJustifyH then scanLine2:SetJustifyH("LEFT") end
     if scanLine2.SetWordWrap then scanLine2:SetWordWrap(false) end
     scanLine2:SetTextColor(0.80, 0.72, 0.56, 1)
-    f._scanCard, f._scanLine1, f._scanLine2 = scanCard, scanLine1, scanLine2
+    local scanLine3 = scanCard:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    scanLine3:SetPoint("TOPLEFT", 10, -62)
+    scanLine3:SetPoint("TOPRIGHT", -10, -62)
+    if scanLine3.SetJustifyH then scanLine3:SetJustifyH("LEFT") end
+    if scanLine3.SetWordWrap then scanLine3:SetWordWrap(false) end
+    scanLine3:SetTextColor(0.80, 0.72, 0.56, 1)
+    f._scanCard, f._scanLine1, f._scanLine2, f._scanLine3 = scanCard, scanLine1, scanLine2, scanLine3
 
-    local recvCard = CreateFrame("Frame", nil, pageKpi, BACKDROP_TEMPLATE)
-    recvCard:SetSize(288, 66)
-    recvCard:SetPoint("TOPLEFT", scanCard, "TOPRIGHT", 8, 0)
-    if recvCard.SetClipsChildren then recvCard:SetClipsChildren(true) end
-    leatherBox(recvCard, 0.90, 0.62, 0.49, 0.26)
-    local recvTitle = recvCard:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    recvTitle:SetPoint("TOPLEFT", 10, -8)
-    recvTitle:SetTextColor(0.45, 0.92, 0.56, 1)
-    recvTitle:SetText("LATEST RECEIVED")
-    local recvLine1 = recvCard:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    recvLine1:SetPoint("TOPLEFT", 10, -26)
-    recvLine1:SetPoint("TOPRIGHT", -10, -26)
-    if recvLine1.SetJustifyH then recvLine1:SetJustifyH("LEFT") end
-    if recvLine1.SetWordWrap then recvLine1:SetWordWrap(false) end
-    recvLine1:SetTextColor(1.0, 0.95, 0.82, 1)
-    local recvLine2 = recvCard:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    recvLine2:SetPoint("TOPLEFT", 10, -44)
-    recvLine2:SetPoint("TOPRIGHT", -10, -44)
-    if recvLine2.SetJustifyH then recvLine2:SetJustifyH("LEFT") end
-    if recvLine2.SetWordWrap then recvLine2:SetWordWrap(false) end
-    recvLine2:SetTextColor(0.80, 0.72, 0.56, 1)
-    f._recvCard, f._recvLine1, f._recvLine2 = recvCard, recvLine1, recvLine2
+    local syncsCard = CreateFrame("Frame", nil, pageKpi, BACKDROP_TEMPLATE)
+    syncsCard:SetSize(336, 84)
+    syncsCard:SetPoint("TOPLEFT", scanCard, "TOPRIGHT", 8, 0)
+    if syncsCard.SetClipsChildren then syncsCard:SetClipsChildren(true) end
+    leatherBox(syncsCard, 0.90, 0.62, 0.49, 0.26)
+    local syncsTitle = syncsCard:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    syncsTitle:SetPoint("TOPLEFT", 10, -8)
+    syncsTitle:SetTextColor(0.45, 0.92, 0.56, 1)
+    syncsTitle:SetText("RECENT SYNCS")
+    local syncRows = {}
+    for i = 1, 3 do
+        local line = syncsCard:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        line:SetPoint("TOPLEFT", 10, -26 - (i - 1) * 18)
+        line:SetPoint("TOPRIGHT", -10, -26 - (i - 1) * 18)
+        if line.SetJustifyH then line:SetJustifyH("LEFT") end
+        if line.SetWordWrap then line:SetWordWrap(false) end
+        line:SetTextColor(0.95, 0.90, 0.78, 1)
+        line:Hide()
+        syncRows[i] = line
+    end
+    f._syncsCard, f._syncRows = syncsCard, syncRows
 
     local pricePane = CreateFrame("Frame", nil, pageKpi, BACKDROP_TEMPLATE)
-    pricePane:SetPoint("TOPLEFT", 14, -138)
+    pricePane:SetPoint("TOPLEFT", 14, -156)
     pricePane:SetPoint("BOTTOMRIGHT", -14, 12)
     if pricePane.SetClipsChildren then pricePane:SetClipsChildren(true) end
     leatherBox(pricePane, 0.90, 0.62, 0.49, 0.26)
@@ -745,11 +751,11 @@ function UI:Create()
     local colFrom = pricePane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     colFrom:SetPoint("TOPRIGHT", -56, -24)
     colFrom:SetTextColor(0.76, 0.66, 0.46, 1)
-    colFrom:SetText("FROM")
+    colFrom:SetText("PLAYER")
     local colAge = pricePane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     colAge:SetPoint("TOPRIGHT", -10, -24)
     colAge:SetTextColor(0.76, 0.66, 0.46, 1)
-    colAge:SetText("AGE")
+    colAge:SetText("TIME")
 
     for i = 1, MAX_PRICE_ROWS do
         local row = CreateFrame("Frame", nil, pricePane)
@@ -798,11 +804,11 @@ function UI:Create()
     end
 
     -- 3 classic bottom tabs anchored below the main frame
-    local tabMap = makeBottomTab(f, "Leyline Web", function() UI:SelectTab("map") end)
+    local tabMap = makeBottomTab(f, "Sync Globe", function() UI:SelectTab("map") end)
     tabMap:SetPoint("TOPLEFT", f, "BOTTOMLEFT", 16, 4)
-    local tabLive = makeBottomTab(f, "Live Feed", function() UI:SelectTab("live") end)
+    local tabLive = makeBottomTab(f, "Live Activity", function() UI:SelectTab("live") end)
     tabLive:SetPoint("LEFT", tabMap, "RIGHT", 4, 0)
-    local tabKpi = makeBottomTab(f, "Ledger & KPIs", function() UI:SelectTab("kpi") end)
+    local tabKpi = makeBottomTab(f, "Price Stats", function() UI:SelectTab("kpi") end)
     tabKpi:SetPoint("LEFT", tabLive, "RIGHT", 4, 0)
     f._tabBtns = { map = tabMap, live = tabLive, kpi = tabKpi }
 
@@ -886,7 +892,7 @@ function UI:Refresh()
     local s = AS.db and AS.db.settings or {}
     local q = t and t:QueueInfo() or { queued = 0, batchTotal = 0, batchSent = 0, activeEncoding = "ascii" }
 
-    f._marketLbl:SetText(string.format("Realm: |cffffd100%s|r  [%s]", tostring(AS.marketKey or "?"), tostring(AS.marketTag or "?")))
+    f._marketLbl:SetText(string.format("Realm: |cffffd100%s|r", tostring(AS.marketKey or "?")))
 
     local curMode = s.mode or "auto"
     if curMode == "realm" then curMode = "auto" end
@@ -907,7 +913,7 @@ function UI:Refresh()
         if (q.queued or 0) > 0 then
             setBtnText(f._pushBtn, "Stop (" .. tostring(q.queued) .. ")")
         else
-            setBtnText(f._pushBtn, "Push DB")
+            setBtnText(f._pushBtn, "Share Now")
         end
     end
 
@@ -916,17 +922,18 @@ function UI:Refresh()
     local applied = b and b.appliedTotal or 0
     local myCount = b and b:GetDBItemCount() or 0
 
-    -- Live Feed cards
+    -- Live Activity cards
     f._cardPeers._value:SetText(tostring(#peers))
     f._cardPeers._sub:SetText("You: " .. AS.FmtCount(myCount) .. " items")
     f._cardSynced._value:SetText(AS.FmtCount(applied))
-    f._cardSynced._sub:SetText("Sent: " .. AS.FmtCount(stats.itemsSent or 0))
+    f._cardSynced._sub:SetText("Shared: " .. AS.FmtCount(stats.itemsSent or 0))
     local txPkts = stats.pricePktsSent or 0
     local rxPkts = stats.pricePktsRecv or 0
-    local avg = txPkts > 0 and string.format("%.1f/pkt", (stats.itemsSent or 0) / txPkts) or "–"
+    local avg = txPkts > 0 and string.format("%s / msg", AS.FmtCount((stats.itemsSent or 0) / txPkts)) or "–"
     f._cardPkts._value:SetText(txPkts .. " / " .. rxPkts)
     f._cardPkts._sub:SetText("Avg " .. avg)
     f._cardQueue._value:SetText(tostring(q.queued or 0))
+    f._cardQueue._sub:SetText((q.queued or 0) > 0 and "Sending..." or "Ready")
     local pct = (q.batchTotal or 0) > 0 and math.max(0, math.min(1, (q.batchSent or 0) / q.batchTotal)) or 0
     local maxW = f._barBg.GetWidth and f._barBg:GetWidth() or 100
     if maxW <= 1 then maxW = 100 end
@@ -952,8 +959,9 @@ function UI:Refresh()
                 row._dot:SetColorTexture(0.32, 0.88, 0.48, 1)
             end
             row._name:SetText(p.name)
-            local tag = p.via == "bnet" and "BN" or "CH"
-            row._meta:SetText(string.format("%s v%s · %s", tag, p.version or "?", AS.RelAge(p.lastSeen)))
+            local tag = p.via == "bnet" and "Battle.net" or "Channel"
+            local timeStr = p.lastDataAt and AS.ClockText(p.lastDataAt) or AS.RelAge(p.lastSeen)
+            row._meta:SetText(tag .. " · " .. timeStr)
             row:Show()
         else
             row:Hide()
@@ -982,34 +990,54 @@ function UI:Refresh()
     local lifeTxP = m.totalPacketsSent or 0
     local lifeRxP = m.totalPacketsRecv or 0
     local lifeScans = m.localFullScans or 0
-    local lifeAvg = lifeTxP > 0 and string.format("%.1f/pkt", lifeSent / lifeTxP) or "–"
+    local lifeAvg = lifeTxP > 0 and string.format("%s / msg", AS.FmtCount(lifeSent / lifeTxP)) or "–"
 
     f._kpiSent._value:SetText(AS.FmtCount(lifeSent))
-    f._kpiSent._sub:SetText("Session: " .. AS.FmtCount(stats.itemsSent or 0))
+    f._kpiSent._sub:SetText("Today: " .. AS.FmtCount(stats.itemsSent or 0))
     f._kpiRecv._value:SetText(AS.FmtCount(lifeRecv))
-    f._kpiRecv._sub:SetText("Session: " .. AS.FmtCount(applied))
+    f._kpiRecv._sub:SetText("Today: " .. AS.FmtCount(applied))
     f._kpiScans._value:SetText(tostring(lifeScans))
-    f._kpiScans._sub:SetText("Session: " .. tostring(b and b.sessionScans or 0))
+    f._kpiScans._sub:SetText("This session: " .. tostring(b and b.sessionScans or 0))
     f._kpiDensity._value:SetText(lifeAvg)
-    f._kpiDensity._sub:SetText(string.format("Pkts: %s / %s", AS.FmtCount(lifeTxP), AS.FmtCount(lifeRxP)))
+    f._kpiDensity._sub:SetText(string.format("Messages: %s / %s", AS.FmtCount(lifeTxP), AS.FmtCount(lifeRxP)))
 
     local ls = m.lastScan
     if ls then
-        local lsAvg = (ls.packets and ls.packets > 0) and string.format("%.1f/pkt", ls.items / ls.packets) or "–"
-        f._scanLine1:SetText(string.format("%s items in %s pkts (%s)", AS.FmtCount(ls.items or 0), tostring(ls.packets or 0), lsAvg))
-        f._scanLine2:SetText(string.format("%s ago (%s) · %s", AS.RelAge(ls.ts), date("%H:%M:%S", ls.ts or time()), tostring(ls.enc or "?")))
+        f._scanLine1:SetText(AS.FmtCount(ls.items or 0) .. " items scanned")
+        f._scanLine2:SetText(AS.ClockText(ls.ts, true) .. " (" .. AS.RelAge(ls.ts, true) .. ")")
+        f._scanLine3:SetText("Database: " .. AS.FmtCount(myCount) .. " items")
     else
         f._scanLine1:SetText("No local scan yet")
-        f._scanLine2:SetText("Run a Full Scan in Auctionator to record")
+        f._scanLine2:SetText("Run a Full Scan in Auctionator")
+        f._scanLine3:SetText("Database: " .. AS.FmtCount(myCount) .. " items")
     end
 
-    local lr = m.lastRecv
-    if lr then
-        f._recvLine1:SetText(string.format("%s: +%d / %d items", tostring(lr.sender or "?"), lr.applied or 0, lr.total or 0))
-        f._recvLine2:SetText(string.format("%s ago · %dB · %s", AS.RelAge(lr.ts), lr.bytes or 0, tostring(lr.enc or "?")))
-    else
-        f._recvLine1:SetText("No peer data yet")
-        f._recvLine2:SetText("Waiting for price updates from allies")
+    local syncs = t and t.recentSyncs or {}
+    if f._syncRows then
+        if #syncs == 0 then
+            f._syncRows[1]:SetTextColor(0.80, 0.72, 0.56, 1)
+            f._syncRows[1]:SetText("No syncs yet – waiting for online players")
+            f._syncRows[1]:Show()
+            for i = 2, #f._syncRows do f._syncRows[i]:Hide() end
+        else
+            for i = 1, #f._syncRows do
+                local sr = syncs[i]
+                local line = f._syncRows[i]
+                if sr then
+                    local clockStr = "|cff8c7e64" .. AS.ClockText(sr.ts, true) .. "|r "
+                    if sr.dir == "in" then
+                        line:SetTextColor(0.45, 0.92, 0.56, 1)
+                        line:SetText(string.format("%sFrom %s  +%s (%s)", clockStr, tostring(sr.peer or "?"), AS.FmtCount(sr.items or 0), tostring(sr.via or "Channel")))
+                    else
+                        line:SetTextColor(1.0, 0.84, 0.34, 1)
+                        line:SetText(string.format("%sShared  %s (%s)", clockStr, AS.FmtCount(sr.items or 0), tostring(sr.via or "Channel")))
+                    end
+                    line:Show()
+                else
+                    line:Hide()
+                end
+            end
+        end
     end
 
     local recent = b and b.recentPrices or {}
@@ -1023,7 +1051,7 @@ function UI:Refresh()
             row._price:SetText(fmtMoney(entry.price))
             row._qty:SetText("x" .. tostring(entry.qty or 1))
             row._from:SetText(tostring(entry.sender or "?"))
-            row._age:SetText(AS.RelAge(entry.ts))
+            row._age:SetText(AS.ClockText(entry.ts))
             row:Show()
         else
             row._itemID = nil

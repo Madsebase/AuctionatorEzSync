@@ -370,16 +370,16 @@ local function buildPeerPools(canvas)
             if not p or not GameTooltip or not GameTooltip.SetOwner then return end
             GameTooltip:SetOwner(selfNode, "ANCHOR_RIGHT")
             GameTooltip:AddLine(tostring(p.name), 1.0, 0.82, 0.0)
-            local encText = p.enc == "8bit" and "8-bit Binary" or (p.enc == "ascii" and "Base91 ASCII" or "Auto")
-            local viaText = p.via == "bnet" and "BNet Turbo (4KB)" or "Realm / Guild"
-            GameTooltip:AddDoubleLine("Transport:", viaText, 0.82, 0.76, 0.62, p.via == "bnet" and 0.74 or 0.95, p.via == "bnet" and 0.52 or 0.88, p.via == "bnet" and 1.0 or 0.70)
-            GameTooltip:AddDoubleLine("Version:", "v" .. tostring(p.version or "?"), 0.82, 0.76, 0.62, 1, 1, 1)
-            GameTooltip:AddDoubleLine("Encoding:", encText, 0.82, 0.76, 0.62, 0.50, 0.90, 0.70)
+            local viaText = p.via == "bnet" and "Battle.net" or "Hidden Channel"
+            GameTooltip:AddDoubleLine("Connection:", viaText, 0.82, 0.76, 0.62, p.via == "bnet" and 0.74 or 0.95, p.via == "bnet" and 0.52 or 0.88, p.via == "bnet" and 1.0 or 0.70)
             GameTooltip:AddDoubleLine("Items Known:", AS.FmtCount(p.items or 0), 0.82, 0.76, 0.62, 1, 1, 1)
             GameTooltip:AddDoubleLine("Received From:", AS.FmtCount(p.shared or 0), 0.82, 0.76, 0.62, 0.36, 0.92, 0.54)
+            local dataText = p.lastDataAt and (AS.ClockText(p.lastDataAt, true) .. " (" .. AS.RelAge(p.lastDataAt, true) .. ")") or "None yet"
+            GameTooltip:AddDoubleLine("Latest Data:", dataText, 0.82, 0.76, 0.62, 0.52, 0.92, 0.70)
             GameTooltip:AddDoubleLine("Last Seen:", AS.RelAge(p.lastSeen, true), 0.82, 0.76, 0.62, 0.95, 0.88, 0.70)
+            GameTooltip:AddDoubleLine("Version:", "v" .. tostring(p.version or "?"), 0.82, 0.76, 0.62, 0.82, 0.82, 0.82)
             GameTooltip:AddLine(" ")
-            GameTooltip:AddLine("Click to pulse sync with this ally.", 0.62, 0.80, 1.0)
+            GameTooltip:AddLine("Click to sync prices with this player.", 0.62, 0.80, 1.0)
             GameTooltip:Show()
         end)
         node:SetScript("OnLeave", function()
@@ -855,12 +855,12 @@ function MapUI:SyncPeers()
     if self.emptyText then
         if n == 0 then
             if isOff then
-                self.emptyText:SetText("Price sharing is turned off. Select Auto, BNet, or Guild above to reconnect.")
+                self.emptyText:SetText("Price sharing is turned off. Select Auto, Battle.net, or Guild above to reconnect.")
             elseif lbl:sub(1, 7) == "Paused:" then
                 self.emptyText:SetText("Price sharing paused (" .. lbl:sub(8):gsub("^%s+", "") .. "). Drag globe to spin.")
             elseif lbl == "No Guild" then
-                self.emptyText:SetText("Not in a guild. Select Auto or BNet above to connect.")
-            elseif lbl == "BNet (awaiting friends)" then
+                self.emptyText:SetText("Not in a guild. Select Auto or Battle.net above to connect.")
+            elseif lbl == "Battle.net (waiting for friends)" then
                 self.emptyText:SetText("Waiting for Battle.net friends running EzSync... Drag globe to spin or click Ping Allies.")
             elseif lbl == "Connecting..." then
                 self.emptyText:SetText("Connecting to sync network... Drag globe to spin.")
@@ -1055,7 +1055,7 @@ function MapUI:Create(parent)
 
     local legend = holder:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     legend:SetPoint("BOTTOMLEFT", 4, 6)
-    legend:SetText("|cffffcc33Gold:|r Sent   |cff48ef8eEmerald:|r Recv   |cffb880ffViolet:|r BNet Turbo   |cff73c2ffBlue:|r Sync")
+    legend:SetText("|cffffcc33Gold:|r Shared   |cff48ef8eGreen:|r Received   |cffb880ffPurple:|r Battle.net   |cff73c2ffBlue:|r Syncing")
 
     local okBtn, pingBtn = pcall(CreateFrame, "Button", nil, holder, "UIPanelButtonTemplate")
     if not okBtn or not pingBtn then

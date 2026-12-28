@@ -5,6 +5,130 @@ _G.AuctionatorEzSync = AS
 AS.name = ADDON_NAME
 AS.version = "0.7.6"
 AS.MAX_AGE_SECONDS = 6 * 3600
+AS.FRAME_BUDGET_MS = 3.0
+local profFn = rawget(_G, "debugprofilestop")
+AS.USE_ASYNC = (type(profFn) == "function")
+
+function AS.ProfNow()
+    local fn = rawget(_G, "debugprofilestop")
+    if type(fn) == "function" then
+        return fn()
+    end
+    return (GetTime and GetTime() * 1000) or (time() * 1000)
+end
+
+local activeBudget = nil
+
+function AS.MaybeYield()
+    if activeBudget and AS.USE_ASYNC and coroutine.running() and AS.ProfNow() >= activeBudget then
+        activeBudget = coroutine.yield()
+    end
+end
+
+-- Iterative bottom-up merge sort that yields cleanly inside frame-budgeted coroutines.
+function AS.SortAsync(list, cmp)
+    local n = #list
+    if n <= 1 then return end
+    if not (AS.USE_ASYNC and coroutine.running() and n > 512) then
+        table.sort(list, cmp)
+        return
+    end
+    local tmp = {}
+    local width = 1
+    local ops = 0
+    local src, dst = list, tmp
+    while width < n do
+        local i = 1
+        while i <= n do
+            local left = i
+            local mid = i + width - 1
+            if mid > n then mid = n end
+            local right = i + width * 2 - 1
+            if right > n then right = n end
+            local l, r, k = left, mid + 1, left
+            while l <= mid and r <= right do
+                if cmp(src[r], src[l]) then
+                    dst[k] = src[r]
+                    r = r + 1
+                else
+                    dst[k] = src[l]
+                    l = l + 1
+                end
+                k = k + 1
+                ops = ops + 1
+                if ops >= 512 then
+                    ops = 0
+                    AS.MaybeYield()
+                end
+            end
+            while l <= mid do
+                dst[k] = src[l]
+                l = l + 1
+                k = k + 1
+            end
+            while r <= right do
+                dst[k] = src[r]
+                r = r + 1
+                k = k + 1
+            end
+            i = i + width * 2
+        end
+        src, dst = dst, src
+        width = width * 2
+    end
+    if src ~= list then
+        for i = 1, n do list[i] = src[i] end
+    end
+end
+
+local asyncJobs = {}
+local asyncFrame = CreateFrame("Frame")
+asyncFrame:Hide()
+
+function AS:StepAsync(budgetMs)
+    local budgetEnd = AS.ProfNow() + (budgetMs or self.FRAME_BUDGET_MS)
+    while #asyncJobs > 0 do
+        local job = asyncJobs[1]
+        activeBudget = budgetEnd
+        local ok, err = coroutine.resume(job.co, budgetEnd)
+        activeBudget = nil
+        if not ok then
+            table.remove(asyncJobs, 1)
+            AS:Debug("async " .. tostring(job.key) .. ": " .. tostring(err))
+        elseif coroutine.status(job.co) == "dead" then
+            table.remove(asyncJobs, 1)
+        else
+            break
+        end
+        if AS.ProfNow() >= budgetEnd then break end
+    end
+    if #asyncJobs == 0 then
+        asyncFrame:Hide()
+    end
+    return #asyncJobs
+end
+
+asyncFrame:SetScript("OnUpdate", function()
+    AS:StepAsync(AS.FRAME_BUDGET_MS)
+end)
+
+function AS:RunAsync(key, fn)
+    if not self.USE_ASYNC then
+        local ok, err = pcall(fn, 1e18)
+        if not ok then AS:Debug("sync " .. tostring(key) .. ": " .. tostring(err)) end
+        return
+    end
+    if key then
+        for i = #asyncJobs, 1, -1 do
+            if asyncJobs[i].key == key then
+                table.remove(asyncJobs, i)
+            end
+        end
+    end
+    local co = coroutine.create(fn)
+    asyncJobs[#asyncJobs + 1] = { key = key, co = co }
+    asyncFrame:Show()
+end
 
 local _, _, _, tocVersion = GetBuildInfo()
 AS.toc = tocVersion or 0
@@ -185,6 +309,11 @@ function AS.RelAge(ts, verbose)
     return verbose and (s .. " ago") or s
 end
 
+function AS.ClockText(ts, withSec)
+    if not ts or ts <= 0 then return "–" end
+    return date(withSec and "%H:%M:%S" or "%H:%M", ts)
+end
+
 local function safeCall(fn, ...)
     if type(fn) ~= "function" then return nil end
     local ok, val = pcall(fn, ...)
@@ -334,7 +463,7 @@ AS:On("AUCTION_HOUSE_SHOW", function()
     local was = AS.atNeutralAH
     AS.atNeutralAH = checkNeutralAH()
     if AS.atNeutralAH then
-        AS:LogFeed("Neutral AH detected – sharing paused.", "warn")
+        AS:LogFeed("Paused at Neutral Auction House.", "warn")
     end
     if was ~= AS.atNeutralAH then
         AS:Fire("HOUSE_CHANGED", AS.atNeutralAH)
@@ -344,7 +473,7 @@ end)
 AS:On("AUCTION_HOUSE_CLOSED", function()
     if AS.atNeutralAH then
         AS.atNeutralAH = false
-        AS:LogFeed("Left neutral AH – sharing resumed.", "info")
+        AS:LogFeed("Resumed after leaving Neutral Auction House.", "info")
         AS:Fire("HOUSE_CHANGED", false)
     end
 end)
@@ -371,7 +500,7 @@ AS:On("PLAYER_LOGIN", function()
     AS.marketTag = nil
     AS.marketKey = AS:MarketKey()
     AS.marketTag = AS.HashTag(AS.marketKey)
-    AS:LogFeed("Initialized on " .. AS.marketKey .. " [" .. AS.marketTag .. "]", "info")
+    AS:LogFeed("Connected on " .. AS.marketKey .. ".", "info")
     AS:Fire("MARKET_READY")
 end)
 
