@@ -82,6 +82,12 @@ local singleBuf = {}
 local singlePending = false
 local presenceTicker = nil
 local flushTicker = nil
+local inWorld = false
+local joinPending = false
+local joinAttempt = 0
+local autoSwapCount = 0
+local zoneJoinScheduled = false
+local tryJoinChannel
 
 function Transport:InvalidateDigest()
     digestCache = nil
@@ -342,6 +348,57 @@ local function resolveChannelID(name)
     return id
 end
 
+local function findMaxZoneSlot()
+    if not GetChannelName then return 0 end
+    local maxZone = 0
+    for i = 1, 10 do
+        local id, rName, instID = GetChannelName(i)
+        if not (AS.IsSecret(id) or AS.IsSecret(rName) or AS.IsSecret(instID)) then
+            if type(id) == "number" and id > 0 and type(instID) == "number" and instID > 0 then
+                maxZone = i
+            end
+        end
+    end
+    return maxZone
+end
+
+local function ensureChannelBelowZoneChannels()
+    if not Transport.channelName or autoSwapCount >= 2 then return end
+    if not (C_ChatInfo and C_ChatInfo.SwapChatChannelsByChannelIndex) then return end
+    local mySlot = resolveChannelID(Transport.channelName)
+    local maxZone = findMaxZoneSlot()
+    if mySlot and maxZone > 0 and mySlot < maxZone then
+        autoSwapCount = autoSwapCount + 1
+        for slot = mySlot, maxZone - 1 do
+            pcall(C_ChatInfo.SwapChatChannelsByChannelIndex, slot, slot + 1)
+        end
+        Transport.channelID = resolveChannelID(Transport.channelName)
+        hideChannelFromChat(Transport.channelName)
+        AS:Fire("STATS_UPDATED")
+    end
+end
+
+tryJoinChannel = function()
+    zoneJoinScheduled = false
+    if mode() ~= "auto" or Transport.channelBlocked or Transport.channelID then
+        joinPending = false
+        return
+    end
+    if findMaxZoneSlot() > 0 or (not inWorld) or joinAttempt >= 4 then
+        joinPending = false
+        Transport:JoinChannel(false)
+        ensureChannelBelowZoneChannels()
+        return
+    end
+    joinAttempt = joinAttempt + 1
+    if C_Timer and C_Timer.After then
+        C_Timer.After(2.5, tryJoinChannel)
+    else
+        joinPending = false
+        Transport:JoinChannel(false)
+    end
+end
+
 function Transport:JoinChannel(sameName)
     if mode() ~= "auto" or self.channelBlocked then return end
     if not sameName or self.channelIndex == 0 then
@@ -369,9 +426,12 @@ function Transport:JoinChannel(sameName)
     hideChannelFromChat(name)
     self.channelID = resolveChannelID(name)
     if self.channelID then
-        AS:LogFeed("Connected to hidden channel.", "info")
-        self:StartProbe()
-        self:SendPresence(true)
+        ensureChannelBelowZoneChannels()
+        if self.channelID then
+            AS:LogFeed("Connected to hidden channel.", "info")
+            self:StartProbe()
+            self:SendPresence(true)
+        end
     end
     AS:Fire("STATS_UPDATED")
 end
@@ -408,10 +468,24 @@ local function onChannelNotice(kind, _, _, _, _, _, _, _, chanName)
         return
     end
     if type(chanName) ~= "string" then return end
-    if not Transport.channelName or not chanName:find(Transport.channelName, 1, true) then return end
+    local isOurs = Transport.channelName and chanName:find(Transport.channelName, 1, true)
+    if not isOurs then
+        if kind == "YOU_JOINED" then
+            if joinPending and findMaxZoneSlot() > 0 and C_Timer and C_Timer.After then
+                if not zoneJoinScheduled then
+                    zoneJoinScheduled = true
+                    C_Timer.After(1.5, tryJoinChannel)
+                end
+            elseif Transport.channelName then
+                ensureChannelBelowZoneChannels()
+            end
+        end
+        return
+    end
     if kind == "YOU_JOINED" or kind == "YOU_CHANGED" then
         hideChannelFromChat(Transport.channelName)
         Transport.channelID = resolveChannelID(Transport.channelName)
+        ensureChannelBelowZoneChannels()
         AS:Fire("STATS_UPDATED")
     elseif kind == "YOU_LEFT" then
         Transport.channelID = nil
@@ -1653,11 +1727,9 @@ AS:On("PLAYER_LOGIN", function()
     end
     -- Delay joining the hidden channel so default zone channels (General/Trade) take slots 1-4 first.
     if C_Timer and C_Timer.After then
-        C_Timer.After(3.5, function()
-            if mode() == "auto" and not Transport.channelBlocked and not Transport.channelID then
-                Transport:JoinChannel(false)
-            end
-        end)
+        joinPending = true
+        joinAttempt = 0
+        C_Timer.After(3.5, tryJoinChannel)
     else
         Transport:JoinChannel(false)
     end
@@ -1685,8 +1757,10 @@ AS:On("PLAYER_LOGIN", function()
 end)
 
 AS:On("PLAYER_ENTERING_WORLD", function()
+    inWorld = true
     byteTokens = math.min(byteTokens, 600)
     holdUntil = math.max(holdUntil, clock() + 2.5)
+    ensureChannelBelowZoneChannels()
 end)
 
 local function onBNAddonMessage(prefix, text, _, senderGameAccountID)
@@ -1791,6 +1865,7 @@ AS:On("CHANNEL_UI_UPDATE", function()
         Transport.channelID = resolveChannelID(Transport.channelName)
         if Transport.channelID then
             hideChannelFromChat(Transport.channelName)
+            ensureChannelBelowZoneChannels()
         end
         if Transport.channelID ~= prev then
             AS:Fire("STATS_UPDATED")

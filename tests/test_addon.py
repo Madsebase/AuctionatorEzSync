@@ -1529,7 +1529,56 @@ def test_11_audit_fixes():
     assert sw_p["ns"].Transport.QueueInfo(sw_p["ns"].Transport).bnetQueued == 0, "Switching to Guild must clear bnetQueue!"
     assert sw_p["ns"].Transport.FlushBNetOne(sw_p["ns"].Transport) is False
 
-    print("  OK: All audit fixes (#1–#16) verified!")
+    # #17: Slow-login zone-channel wait & auto-rescue from /1
+    slow_p = make_peer("SlowLogin")
+    slow_slots = {}
+
+    def slow_get_chan(arg):
+        if isinstance(arg, int):
+            entry = slow_slots.get(arg)
+            return (arg, entry[0], entry[1]) if entry else (0, "", 0)
+        for s_idx, (cname, inst_id) in slow_slots.items():
+            if cname == arg:
+                return (s_idx, cname, inst_id)
+        return (0, "", 0)
+
+    slow_p["lua"].globals().GetChannelName = slow_get_chan
+    slow_p["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    slow_p["fire_event"]("PLAYER_LOGIN")
+    slow_p["fire_event"]("PLAYER_ENTERING_WORLD")
+    slow_p["run_timers"](4.0)
+    assert slow_p["ns"].Transport.channelName is None, "Must wait for General/Trade on slow login!"
+    slow_slots[1] = ("General", 1)
+    slow_slots[2] = ("Trade", 2)
+    slow_p["run_timers"](3.0)
+    assert slow_p["ns"].Transport.channelName == "AucEzSync1", "Should join once zone channels appear!"
+
+    # Test B: Rescue AucEzSync1 from slot 1 below General (2) and Trade (3)
+    res_p = make_peer("RescueSlot1")
+    res_slots = {1: ("AucEzSync1", 0), 2: ("General", 1), 3: ("Trade", 2)}
+
+    def res_get_chan(arg):
+        if isinstance(arg, int):
+            entry = res_slots.get(arg)
+            return (arg, entry[0], entry[1]) if entry else (0, "", 0)
+        for s_idx, (cname, inst_id) in res_slots.items():
+            if cname == arg:
+                return (s_idx, cname, inst_id)
+        return (0, "", 0)
+
+    def res_swap(a, b):
+        res_slots[a], res_slots[b] = res_slots.get(b), res_slots.get(a)
+
+    res_p["lua"].globals().GetChannelName = res_get_chan
+    res_p["lua"].globals().C_ChatInfo.SwapChatChannelsByChannelIndex = res_swap
+    res_p["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    res_p["fire_event"]("PLAYER_LOGIN")
+    res_p["ns"].Transport.channelName = "AucEzSync1"
+    res_p["fire_event"]("CHANNEL_UI_UPDATE")
+    assert res_slots[1][0] == "General" and res_slots[2][0] == "Trade" and res_slots[3][0] == "AucEzSync1", f"Bad rescued order: {res_slots}"
+    assert res_p["ns"].Transport.channelID == 3, f"Expected channelID=3 after rescue, got {res_p['ns'].Transport.channelID}"
+
+    print("  OK: All audit fixes (#1–#17) verified!")
 
 
 def test_12_auto_two_way_sync():

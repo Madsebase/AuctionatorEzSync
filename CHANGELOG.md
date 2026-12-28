@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Bug Fixes
+- **Fixed a bug where** the hidden addon channel could still claim `/1` instead of General chat after a slow loading screen or on an existing setup – the addon now waits for General and Trade to join first and automatically moves its hidden channel below them if it ever lands ahead of your zone channels.
+
 ## v0.8.0
 
 ### New Features
