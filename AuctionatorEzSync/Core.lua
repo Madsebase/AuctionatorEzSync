@@ -3,7 +3,7 @@ local ADDON_NAME, AS = ...
 _G.AuctionatorEzSync = AS
 
 AS.name = ADDON_NAME
-AS.version = "0.7.5"
+AS.version = "0.7.6"
 AS.MAX_AGE_SECONDS = 6 * 3600
 
 local _, _, _, tocVersion = GetBuildInfo()

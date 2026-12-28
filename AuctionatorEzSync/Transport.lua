@@ -310,9 +310,15 @@ end
 
 local function resolveChannelID(name)
     if not name or not GetChannelName then return nil end
-    local id = GetChannelName(name)
-    if type(id) == "number" and id > 0 then return id end
-    return nil
+    local id, resolvedName, instanceID = GetChannelName(name)
+    if type(id) ~= "number" or id <= 0 then return nil end
+    -- Refuse Blizzard zone channels (General, Trade, LocalDefense, etc.) where instanceID > 0.
+    if type(instanceID) == "number" and instanceID > 0 then return nil end
+    -- Verify the slot still belongs to our custom channel name after reordering.
+    if type(resolvedName) == "string" and resolvedName ~= "" and resolvedName:lower() ~= name:lower() then
+        return nil
+    end
+    return id
 end
 
 function Transport:JoinChannel(sameName)
@@ -387,6 +393,9 @@ local function onChannelNotice(kind, _, _, _, _, _, _, _, chanName)
         hideChannelFromChat(Transport.channelName)
         Transport.channelID = resolveChannelID(Transport.channelName)
         AS:Fire("STATS_UPDATED")
+    elseif kind == "YOU_LEFT" then
+        Transport.channelID = nil
+        AS:Fire("STATS_UPDATED")
     end
 end
 
@@ -435,7 +444,7 @@ local function touchPeer(sender, fields)
     end
     if isNew or (fields and fields.items and fields.items > 0 and fields.items ~= prevItems) then
         if (p.items or 0) > 0 or (isNew and not fields) then
-            Transport:SchedulePeerSync(p.bnetID, 4.5)
+            Transport:SchedulePeerSync(p.bnetID, 6.0)
         end
     end
     AS:Fire("PEERS_UPDATED")
@@ -467,8 +476,8 @@ local function targetDist()
         if IsInGuild and IsInGuild() then return "GUILD", nil end
         return nil, nil
     elseif m == "auto" then
-        if not Transport.channelBlocked then
-            local id = Transport.channelID or resolveChannelID(Transport.channelName)
+        if not Transport.channelBlocked and Transport.channelName then
+            local id = resolveChannelID(Transport.channelName)
             Transport.channelID = id
             if id then return "CHANNEL", id end
         end
@@ -1118,7 +1127,7 @@ function Transport:ScheduleAutoStart()
         self:RequestSync()
     end
     if C_Timer and C_Timer.After then
-        C_Timer.After(4.0, run)
+        C_Timer.After(5.5, run)
     else
         run()
     end
@@ -1415,7 +1424,16 @@ AS:On("PLAYER_LOGIN", function()
     if C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix then
         pcall(C_ChatInfo.RegisterAddonMessagePrefix, Transport.PREFIX)
     end
-    Transport:JoinChannel(false)
+    -- Delay joining the hidden channel so default zone channels (General/Trade) take slots 1-4 first.
+    if C_Timer and C_Timer.After then
+        C_Timer.After(3.5, function()
+            if mode() == "auto" and not Transport.channelBlocked and not Transport.channelID then
+                Transport:JoinChannel(false)
+            end
+        end)
+    else
+        Transport:JoinChannel(false)
+    end
     if mode() == "guild" then
         Transport:SendPresence(true)
     end
@@ -1559,6 +1577,18 @@ AS:On("CHAT_MSG_ADDON", onAddonMessage)
 AS:On("BN_CHAT_MSG_ADDON", onBNAddonMessage)
 AS:On("CHAT_MSG_CHANNEL_NOTICE", onChannelNotice)
 AS:On("CHAT_MSG_CHANNEL_NOTICE_USER", onNoticeUser)
+AS:On("CHANNEL_UI_UPDATE", function()
+    if Transport.channelName then
+        local prev = Transport.channelID
+        Transport.channelID = resolveChannelID(Transport.channelName)
+        if Transport.channelID then
+            hideChannelFromChat(Transport.channelName)
+        end
+        if Transport.channelID ~= prev then
+            AS:Fire("STATS_UPDATED")
+        end
+    end
+end)
 
 AS:RegisterCallback("SETTINGS_CHANGED", function()
     local curMode = mode()

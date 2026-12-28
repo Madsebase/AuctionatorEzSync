@@ -576,8 +576,8 @@ def test_2_two_peer_process_scan_presence_and_kpi():
     for p in (alice, bob):
         p["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
         p["fire_event"]("PLAYER_LOGIN")
+        p["run_timers"](6.0)
         assert "AucEzSync1" in p["state"]["removed_channels"], "Channel should be hidden from chat frames!"
-        p["run_timers"](4.5)
 
     # Confirm both peers passed E1 auto-probe and discovered each other via H1
     assert alice["ns"].Transport.activeEncoding == "8bit"
@@ -665,7 +665,7 @@ def test_3_auto_probe_fallback():
     for p in (alice, bob):
         p["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
         p["fire_event"]("PLAYER_LOGIN")
-        p["run_timers"](4.5)
+        p["run_timers"](6.0)
 
     assert alice["ns"].Transport.activeEncoding == "ascii"
     assert alice["ns"].Transport.stats.probesFailed == 1
@@ -959,7 +959,7 @@ def test_8_ctl_byte_budget_pacer():
     peer = make_peer("Pacer")
     peer["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
     peer["fire_event"]("PLAYER_LOGIN")
-    peer["run_timers"](1.0)
+    peer["run_timers"](4.0)
     t = peer["ns"].Transport
     # Ensure full burst tokens at start (bypass login presence cost)
     peer["state"]["sent_messages"].clear()
@@ -1025,6 +1025,7 @@ def test_9_multipeer_s1_relay_and_bnet_sync():
         p["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
         p["fire_event"]("PLAYER_LOGIN")
     for p in peers.values():
+        p["run_timers"](4.0)
         p["ns"].Transport.SendPresence(p["ns"].Transport, True)
         p["ns"].Transport.FlushAll(p["ns"].Transport)
     for p in peers.values():
@@ -1157,7 +1158,7 @@ def test_10_v07_bnet_probe_cascade_and_3d_globe():
     p = make_peer("Cascade")
     p["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
     p["fire_event"]("PLAYER_LOGIN")
-    p["run_timers"](1.0)
+    p["run_timers"](4.0)
     ns = p["ns"]
     assert ns.db.settings.mode == "auto", f"Default mode should be auto, got {ns.db.settings.mode}"
     p["fire_event"]("CHAT_MSG_CHANNEL_NOTICE", "NOT_ALLOWED_IN_CHANNEL", "", "", "", "", "", "", "", "AucEzSync1")
@@ -1402,10 +1403,38 @@ def test_11_audit_fixes():
     rot_p = make_peer("Rotator")
     rot_p["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
     rot_p["fire_event"]("PLAYER_LOGIN")
+    assert rot_p["ns"].Transport.channelName is None, "Channel join must be delayed past t=0!"
+    rot_p["run_timers"](4.0)
     assert rot_p["ns"].Transport.channelName == "AucEzSync1"
     rot_p["fire_event"]("CHAT_MSG_CHANNEL_NOTICE_USER", "PASSWORD_CHANGED", "Griefer", "", "AucEzSync1")
     assert rot_p["ns"].Transport.IsMuted(rot_p["ns"].Transport, "Griefer") is True
     assert rot_p["ns"].Transport.channelName == "AucEzSync2"
+
+    # #12: Channel reorder & Blizzard zone-channel (General) guard
+    reord_p = make_peer("Reorder")
+    reord_p["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    reord_p["fire_event"]("PLAYER_LOGIN")
+    assert reord_p["ns"].Transport.channelName is None, "JoinChannel must wait for default zone channels!"
+    reord_p["run_timers"](4.0)
+    assert reord_p["ns"].Transport.channelName == "AucEzSync1"
+    # User drags AucEzSync1 from slot 5 -> slot 6, General occupies slot 1
+    reord_p["lua"].globals().GetChannelName = lambda nm: (6, "AucEzSync1", 0) if nm == "AucEzSync1" else (1, "General - Elwynn Forest", 1)
+    reord_p["fire_event"]("CHANNEL_UI_UPDATE")
+    assert reord_p["ns"].Transport.channelID == 6, f"Expected reordered slot 6, got {reord_p['ns'].Transport.channelID}"
+    reord_p["state"]["sent_messages"].clear()
+    reord_p["ns"].Transport.Enqueue(reord_p["ns"].Transport, "P4,eld2,8,abc,r77,x", reord_p["lua"].table())
+    reord_p["state"]["clock"] += 5.0
+    assert reord_p["ns"].Transport.FlushOne(reord_p["ns"].Transport) is True
+    sent_ch = [m for m in reord_p["state"]["sent_messages"] if m[2] == "CHANNEL"]
+    assert len(sent_ch) == 1 and sent_ch[0][3] == 6, f"Expected CHANNEL send to slot 6, got {sent_ch}"
+    # If slot resolves to a Blizzard zone channel (instanceID > 0 / wrong name), refuse CHANNEL send
+    reord_p["lua"].globals().GetChannelName = lambda _nm: (1, "General - Elwynn Forest", 1)
+    reord_p["state"]["sent_messages"].clear()
+    reord_p["ns"].Transport.Enqueue(reord_p["ns"].Transport, "P4,eld2,8,abc,r78,x", reord_p["lua"].table())
+    reord_p["state"]["clock"] += 5.0
+    reord_p["ns"].Transport.FlushOne(reord_p["ns"].Transport)
+    bad_ch = [m for m in reord_p["state"]["sent_messages"] if m[2] == "CHANNEL"]
+    assert len(bad_ch) == 0, f"MUST NOT send addon packets to General/zone channel! got {bad_ch}"
 
     # #11: OWN_GRACE_SECONDS protects fresh own scan from peer record within 4 minutes
     own_ts = rot_p["state"]["now"]
