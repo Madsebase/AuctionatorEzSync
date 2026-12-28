@@ -164,6 +164,9 @@ local function newMetricsBucket()
         localFullScans = 0,
         lastLocalScanAt = 0,
         lastSyncAt = 0,
+        dbBaselineTs = 0,     -- true AH scan timestamp of bulk Auctionator.Database.db entries
+        dbBaselineOwn = false,-- true if dbBaselineTs came from our own local full scan
+        scanOverrides = {},   -- bounded dbKey -> scanMin for items newer than dbBaselineTs
         lastScan = nil,       -- { ts, items, packets, enc }
         lastRecv = nil,       -- { ts, sender, applied, total, bytes, enc }
     }
@@ -185,6 +188,9 @@ function AS:Metrics()
                 localFullScans = old.localFullScans or 0,
                 lastLocalScanAt = old.lastLocalScanAt or 0,
                 lastSyncAt = old.lastSyncAt or (old.lastRecv and old.lastRecv.ts) or 0,
+                dbBaselineTs = old.dbBaselineTs or old.lastLocalScanAt or 0,
+                dbBaselineOwn = (old.dbBaselineOwn == true) or ((old.lastLocalScanAt or 0) > 0),
+                scanOverrides = {},
                 lastScan = old.lastScan,
                 lastRecv = old.lastRecv,
             }
@@ -194,6 +200,13 @@ function AS:Metrics()
     if type(bucket) ~= "table" then
         bucket = newMetricsBucket()
         self.db.metricsByMarket[key] = bucket
+    end
+    if bucket.dbBaselineTs == nil then
+        bucket.dbBaselineTs = bucket.lastLocalScanAt or 0
+        bucket.dbBaselineOwn = (bucket.lastLocalScanAt or 0) > 0
+    end
+    if type(bucket.scanOverrides) ~= "table" then
+        bucket.scanOverrides = {}
     end
     return bucket
 end

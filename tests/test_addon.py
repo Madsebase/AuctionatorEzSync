@@ -1735,7 +1735,10 @@ def test_13_zero_stutter_async_61k():
     assert len(ns.Transport.recentSyncs) >= 1, "recentSyncs should record outbound share!"
 
     # 4) Inbound multi-packet Battle.net burst (6,000 items -> >= 3 P4 packets, FIFO async, no drops!)
-    rx_recs = to_lua_records(lua, make_records(6000, seed=99, base_min=p["state"]["now"] // 60))
+    rx_raw = make_records(6000, seed=99, base_min=p["state"]["now"] // 60)
+    for r in rx_raw:
+        r["min"] = p["state"]["now"] // 60
+    rx_recs = to_lua_records(lua, rx_raw)
     pkts, _ = ns.Codec.PackBitstreamP4(rx_recs, ns.MarketTag(ns), "r99", "8bit", 3980)
     assert len(pkts) >= 3, f"Expected >= 3 BNet P4 packets for 6,000 items, got {len(pkts)}"
     ns.Bridge.appliedTotal = 0
@@ -1748,6 +1751,21 @@ def test_13_zero_stutter_async_61k():
     assert peer_info.lastDataAt is not None and peer_info.lastDataAt > 0, "Expected peer.lastDataAt set after inbound burst!"
     has_in_sync = any(ns.Transport.recentSyncs[i].dir == "in" for i in range(1, len(ns.Transport.recentSyncs) + 1))
     assert has_in_sync, "Expected inbound entry in recentSyncs!"
+
+    # 5) Async ProcessScan + delayed SetPrice tick dedup (must NOT double-broadcast via QueueSingle!)
+    p["state"]["sent_messages"].clear()
+    ns.Transport.stats.itemsSent = 0
+    scan_idx = lua.table()
+    for r in make_records(500, seed=505, base_min=p["state"]["now"] // 60):
+        dk = ns.Codec.FormatDBKey(r["id"] + 40000, 0, None)
+        scan_idx[dk] = lua.table_from([lua.table(price=r["price"], available=r["qty"])])
+    adb = lua.globals().Auctionator.Database
+    adb.ProcessScan(adb, scan_idx)
+    p["run_timers"](0.5)  # Auctionator SetPrice ticks fire while async "scan" job is still queued
+    drain_async()
+    p["run_timers"](3.0)  # Flush any QueueSingle timer if one leaked
+    drain_async()
+    assert ns.Transport.stats.itemsSent == 500, f"Async ProcessScan double-broadcasted! itemsSent={ns.Transport.stats.itemsSent}"
 
     # Verify persistent LastSyncAt() and /ezsync status output
     assert ns.LastSyncAt(ns) is not None, "LastSyncAt() should return timestamp after sync!"
@@ -1772,6 +1790,109 @@ def test_13_zero_stutter_async_61k():
     print("  OK: 61.4k async time-slicing, persistent digest cache, recentSyncs & clean UI verified!")
 
 
+def test_14_preserve_real_ah_timestamps():
+    print("[Test 14] Real AH scan timestamp preservation (relay, reload, single override, cross-midnight)...")
+    t_now = 1766500000
+    t_1000 = t_now - 14400  # 10:00 (4h ago)
+    t_1200 = t_now - 7200   # 12:00 (2h ago)
+    t_1330 = t_now - 1800   # 13:30 (30m ago)
+    min_1000 = t_1000 // 60
+    min_1200 = t_1200 // 60
+    min_1330 = t_1330 // 60
+
+    # 1) A scans 60 items at 10:00; B receives at 14:00, reloads, and relays to C -> MUST carry 10:00!
+    b = make_peer("Bravo", now_ts=t_now)
+    b["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    b["fire_event"]("PLAYER_LOGIN")
+    b["run_timers"](4.0)
+    recs_a = make_records(60, seed=1401, base_min=min_1000)
+    for r in recs_a:
+        r["min"] = min_1000
+    assert b["ns"].Bridge.ApplyPeerRecords(b["ns"].Bridge, "Alpha", to_lua_records(b["lua"], recs_a)) == 60
+    # Simulate /reload on B
+    b["ns"].Bridge.localMeta = b["lua"].table()
+    b["ns"].Transport.InvalidateDigest(b["ns"].Transport)
+    snap_b = b["ns"].Bridge.CollectSnapshot(b["ns"].Bridge, 0, None, b["lua"].table(todayOnly=True))
+    assert len(snap_b) == 60, f"Expected 60 items after B reload, got {len(snap_b)}"
+    assert snap_b[1].min == min_1000, f"B reset timestamp on relay! got {snap_b[1].min}, want {min_1000}"
+
+    # 2) C scanned locally at 12:00, reloads, receives B's 10:00 relay -> MUST NOT overwrite C's 12:00 prices!
+    c = make_peer("Charlie", now_ts=t_now)
+    c["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    c["fire_event"]("PLAYER_LOGIN")
+    c["state"]["now"] = t_1200
+    idx_c = c["lua"].table()
+    for r in recs_a:
+        idx_c[c["ns"].Codec.FormatDBKey(r["id"], r["keyKind"], r["keyExtra"])] = c["lua"].table_from([
+            c["lua"].table(price=r["price"] + 1234, available=1)
+        ])
+    c_db = c["lua"].globals().Auctionator.Database
+    c_db.ProcessScan(c_db, idx_c)
+    c["run_timers"](1.0)
+    c["state"]["now"] = t_now
+    # Simulate /reload on C and relay Bravo's snapshot via Python list (separate Lua runtimes)
+    c["ns"].Bridge.localMeta = c["lua"].table()
+    relay_recs = [
+        {
+            "id": snap_b[i].id,
+            "price": snap_b[i].price,
+            "qty": snap_b[i].qty,
+            "min": snap_b[i].min,
+            "keyKind": snap_b[i].keyKind,
+            "keyExtra": snap_b[i].keyExtra,
+        }
+        for i in range(1, len(snap_b) + 1)
+    ]
+    overwritten = c["ns"].Bridge.ApplyPeerRecords(c["ns"].Bridge, "Bravo", to_lua_records(c["lua"], relay_recs))
+    assert overwritten == 0, f"Older 10:00 relay overwrote C's newer 12:00 local scan! overwritten={overwritten}"
+
+    # 3) B receives 1 single item scanned at 13:30 on top of 10:00 bulk baseline, reloads -> keeps BOTH timestamps!
+    single_id = recs_a[0]["id"]
+    single_key = b["ns"].Codec.FormatDBKey(single_id, recs_a[0]["keyKind"], recs_a[0]["keyExtra"])
+    single_rec = to_lua_records(b["lua"], [{
+        "id": single_id,
+        "price": recs_a[0]["price"] + 500,
+        "qty": 1,
+        "min": min_1330,
+        "keyKind": recs_a[0]["keyKind"],
+        "keyExtra": recs_a[0]["keyExtra"],
+    }])
+    assert b["ns"].Bridge.ApplyPeerRecords(b["ns"].Bridge, "Delta", single_rec) == 1
+    # Simulate /reload + MARKET_READY hydration
+    b["ns"].Bridge.localMeta = b["lua"].table()
+    b["ns"].Fire(b["ns"], "MARKET_READY")
+    snap_b2 = b["ns"].Bridge.CollectSnapshot(b["ns"].Bridge, 0, None, b["lua"].table(todayOnly=True))
+    mins_by_key = {}
+    for i in range(1, len(snap_b2) + 1):
+        r = snap_b2[i]
+        mins_by_key[b["ns"].Codec.FormatDBKey(r.id, r.keyKind, r.keyExtra)] = r.min
+    assert mins_by_key[single_key] == min_1330, f"Single override lost on reload! got {mins_by_key[single_key]}, want {min_1330}"
+    other_key = b["ns"].Codec.FormatDBKey(recs_a[1]["id"], recs_a[1]["keyKind"], recs_a[1]["keyExtra"])
+    assert mins_by_key[other_key] == min_1000, f"Bulk baseline shifted! got {mins_by_key[other_key]}, want {min_1000}"
+
+    # 4) Cross-midnight preservation: now is 00:10 on day 1, received item was scanned at 23:50 on day 0
+    scan_day_0 = t_now - 86400 - 600  # day 1 started 10 min ago (t_now - 600)
+    m_peer = make_peer("Midnight", now_ts=t_now)
+    m_peer["lua"].globals().Auctionator.Constants.SCAN_DAY_0 = scan_day_0
+    m_peer["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    m_peer["fire_event"]("PLAYER_LOGIN")
+    yest_min = (t_now - 1200) // 60  # 20 min ago = 23:50 on day 0
+    m_peer["auc_db"]["77002"] = m_peer["lua"].table(
+        m=9999, h=m_peer["lua"].table(**{"1": 9999}), l=m_peer["lua"].table(), a=m_peer["lua"].table(**{"1": 1})
+    )
+    mid_recs = to_lua_records(m_peer["lua"], [
+        {"id": 77001, "price": 4500, "qty": 3, "min": yest_min, "keyKind": 0, "keyExtra": None},
+        {"id": 77002, "price": 1111, "qty": 1, "min": yest_min, "keyKind": 0, "keyExtra": None},
+    ])
+    mid_applied = m_peer["ns"].Bridge.ApplyPeerRecords(m_peer["ns"].Bridge, "NightOwl", mid_recs)
+    assert mid_applied == 1, f"Expected only item 77001 applied (77002 has today's scan), got {mid_applied}"
+    e1 = m_peer["auc_db"]["77001"]
+    assert e1.h["0"] == 4500 and e1.h["1"] is None, "Cross-midnight item must stay on day 0, NOT reset to day 1!"
+    assert m_peer["auc_db"]["77002"].m == 9999, "Day-0 item overwrote day-1 scan!"
+
+    print("  OK: Real AH scan timestamps preserved across relay, reload, single override, and midnight!")
+
+
 def main():
     test_1_codec_fuzz()
     test_2_two_peer_process_scan_presence_and_kpi()
@@ -1786,7 +1907,8 @@ def main():
     test_11_audit_fixes()
     test_12_auto_two_way_sync()
     test_13_zero_stutter_async_61k()
-    print("\nALL 13 TESTS PASSED.")
+    test_14_preserve_real_ah_timestamps()
+    print("\nALL 14 TESTS PASSED.")
 
 
 if __name__ == "__main__":

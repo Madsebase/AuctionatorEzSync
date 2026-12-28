@@ -10,11 +10,13 @@
 ### Improvements
 - **Eliminated frame stutters on large databases:** Heavy background work (checking your database, preparing updates, and saving incoming prices) is now spread gently across frames instead of running all at once, removing the sharp CPU spikes on 60k+ item databases.
 - **Improved background checks:** Unchanged databases are remembered instead of being re-scanned every few minutes.
-- **Smoother scans and open window:** Large Auctionator full scans and **Export** no longer freeze your game, **Share Now** shows *Preparing...* while getting prices ready, and only the open tab updates each second.
+- **Smoother scans and open window:** Large Auctionator full scans and **Export** no longer freeze your game, **Share Now** shows *Preparing...* while getting prices ready, only the open tab updates each second, and background sync checks skip sorting when players are already up to date.
 - **Single-player sync on the globe:** Clicking an ally on the **Sync Globe** now syncs with that player instead of pinging everyone on your friends list.
 - **Simplified wording across the addon window:** Replaced technical labels and abbreviations (such as *TX/RX*, *pkts*, *Push DB*, *Ledger & KPIs*, and internal realm tags) with plain, readable labels (**Sync Globe**, **Live Activity**, **Price Stats**, **Share Now**, **Activity Log**, and **Battle.net**).
 
 ### Bug Fixes
+- **Fixed a bug where** shared items could lose their original Auction House scan time when received, reloaded, or passed across midnight – every item now keeps the time it was actually scanned, and older relayed prices cannot overwrite newer local scans after a reload.
+- **Fixed a bug where** a full scan could send items twice through single-item updates while Auctionator finished saving the scan.
 - **Fixed a bug where** fast multi-packet Battle.net transfers could drop earlier packets and lose prices.
 - **Fixed a bug where** one Battle.net friend logging off mid-transfer could block every other friend behind them in the queue.
 - **Fixed a bug where** Battle.net friends also in the hidden channel appeared twice and received duplicate updates.

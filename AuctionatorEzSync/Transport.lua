@@ -1382,9 +1382,10 @@ local function computeSyncDiff(sinceStr, digest, senderKey)
     local sinceMin = Codec.N36(sinceStr)
     if not sinceMin then return nil, nil end
     local maxAge = AS.MAX_AGE_SECONDS
-    local snap = AS.Bridge and AS.Bridge:CollectSnapshot(sinceMin * 60, maxAge, { todayOnly = true, includeDB = true }) or {}
+    local snap = AS.Bridge and AS.Bridge:CollectSnapshot(sinceMin * 60, maxAge, { todayOnly = true, includeDB = true, unsorted = true }) or {}
     if #snap == 0 then return nil, nil end
     local mine = Transport.BuildDigest(snap)
+    if digest == mine then return nil, mine end
     if senderKey then
         local prev = s1Answered[senderKey]
         if prev and prev.reqDigest == digest and prev.myDigest == mine and (now() - prev.at) < Transport.S1_REPEAT_TTL then
@@ -1548,7 +1549,7 @@ local function onAddonMessage(prefix, text, dist, sender)
                 if pInfo and pInfo.bnetID then
                     answeredRids[rid] = clock()
                     pendingReplies[rid] = nil
-                    local pkts = Transport:BroadcastScan(diff, false, rid, { bnetOnly = pInfo.bnetID, alreadySorted = true })
+                    local pkts = Transport:BroadcastScan(diff, false, rid, { bnetOnly = pInfo.bnetID })
                     if pkts > 0 and senderKey then
                         s1Answered[senderKey] = { reqDigest = digest, myDigest = mine, at = now() }
                     end
@@ -1601,10 +1602,13 @@ local function onAddonMessage(prefix, text, dist, sender)
                         local function send()
                             if not pendingReplies[myRid] or answeredRids[myRid] then return end
                             pendingReplies[myRid] = nil
-                            local pkts = Transport:BroadcastScan(myDiff, false, myRid, { alreadySorted = true })
-                            if pkts > 0 and senderKey then
-                                s1Answered[senderKey] = { reqDigest = digest, myDigest = mine, at = now() }
+                            local function markAnswered(sentPkts)
+                                if sentPkts and sentPkts > 0 and senderKey then
+                                    s1Answered[senderKey] = { reqDigest = digest, myDigest = mine, at = now() }
+                                end
                             end
+                            local pkts = Transport:BroadcastScan(myDiff, false, myRid, { onDone = markAnswered })
+                            markAnswered(pkts)
                         end
                         if C_Timer and C_Timer.After then C_Timer.After(wait, send) else send() end
                     end
@@ -1614,10 +1618,13 @@ local function onAddonMessage(prefix, text, dist, sender)
                     local function send()
                         if not pendingReplies[rid] or answeredRids[rid] then return end
                         pendingReplies[rid] = nil
-                        local pkts = Transport:BroadcastScan(diff, false, rid, { alreadySorted = true })
-                        if pkts > 0 and senderKey then
-                            s1Answered[senderKey] = { reqDigest = digest, myDigest = mine, at = now() }
+                        local function markAnswered(sentPkts)
+                            if sentPkts and sentPkts > 0 and senderKey then
+                                s1Answered[senderKey] = { reqDigest = digest, myDigest = mine, at = now() }
+                            end
                         end
+                        local pkts = Transport:BroadcastScan(diff, false, rid, { onDone = markAnswered })
+                        markAnswered(pkts)
                     end
                     if C_Timer and C_Timer.After then C_Timer.After(wait, send) else send() end
                 end
@@ -1748,7 +1755,7 @@ local function onBNAddonMessage(prefix, text, _, senderGameAccountID)
         local function handleBNetS1()
             local diff, mine = computeSyncDiff(sSince, sDigest, senderKey)
             if diff and not pausedReason() then
-                local pkts = Transport:BroadcastScan(diff, false, sRid, { bnetOnly = senderGameAccountID, alreadySorted = true })
+                local pkts = Transport:BroadcastScan(diff, false, sRid, { bnetOnly = senderGameAccountID })
                 if pkts > 0 and senderKey then
                     s1Answered[senderKey] = { reqDigest = sDigest, myDigest = mine, at = now() }
                 end
