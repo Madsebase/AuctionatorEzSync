@@ -1,30 +1,34 @@
 # Changelog
 
-## Unreleased
+## v0.8.0
 
 ### New Features
-- **Added latest data timestamps per player:** The **Online Allies** list and the globe tooltip now show the exact time of the most recent prices received from each person.
-- **Added a Recent Syncs card on Price Stats:** See the latest incoming and outgoing price syncs at a glance, grouped cleanly with timestamps, player names, item counts, and connection type.
-- **Added most recent sync time in the status bar and `/ezsync status`:** You can now see when the last sync happened right in the top bar, in `/ezsync status`, and after reloading your UI.
+- **Added a Recent Syncs card on Price Stats** so you can see your latest incoming and outgoing price transfers at a glance – complete with timestamps, player names, item counts, and connection type – instead of having to dig through the live log.
+- **Added latest data timestamps per player:** The **Online Allies** list and hovering a player on the **Sync Globe** now show the exact time you last received prices from each person, making it easy to tell whose prices are fresh.
+- **Added a persistent Last Sync timestamp in the top status bar and `/ezsync status`:** You can now see when your last sync happened right at the top of the addon window (across all tabs) and in `/ezsync status`, and it stays remembered across `/reload`.
 
 ### Improvements
-- **Eliminated frame stutters on large databases:** Heavy background work (checking your database, preparing updates, and saving incoming prices) is now spread gently across frames instead of running all at once, removing the sharp CPU spikes on 60k+ item databases.
-- **Improved background checks:** Unchanged databases are remembered instead of being re-scanned every few minutes.
-- **Smoother scans and open window:** Large Auctionator full scans and **Export** no longer freeze your game, **Share Now** shows *Preparing...* while getting prices ready, only the open tab updates each second, and background sync checks skip sorting when players are already up to date.
-- **Single-player sync on the globe:** Clicking an ally on the **Sync Globe** now syncs with that player instead of pinging everyone on your friends list.
-- **Simplified wording across the addon window:** Replaced technical labels and abbreviations (such as *TX/RX*, *pkts*, *Push DB*, *Ledger & KPIs*, and internal realm tags) with plain, readable labels (**Sync Globe**, **Live Activity**, **Price Stats**, **Share Now**, **Activity Log**, and **Battle.net**).
+- **Improved performance on large Auctionator databases (zero frame stutters):** Heavy background work – checking your database, packing updates, running full scans, and saving incoming prices – is now spread gently across frames instead of running all at once, eliminating the brief freezes and CPU spikes on 60k+ item databases.
+- **Improved background sync efficiency:** Unchanged databases are now remembered instead of being re-scanned every 5 minutes, and incoming sync checks skip sorting and scanning when you and your friends are already up to date.
+- **Improved window and Export responsiveness:** Opening **Export** no longer scans past its safe item cap, clicking **Share Now** now shows *"Preparing..."* while your prices are being packed, only the tab you are viewing redraws each second, and incoming sync bursts no longer re-count your whole Auctionator database on every packet.
+- **Changed the addon wording to plain English:** Replaced technical labels and abbreviations (*TX/RX*, *pkts*, *Push DB*, *Ledger & KPIs*, *BNet*, *8bit*, and internal realm tags) with clear labels (**Sync Globe**, **Live Activity**, **Price Stats**, **Share Now**, **Activity Log**, and **Battle.net**) so the window makes sense at a glance.
+- **Improved single-ally syncing on the Sync Globe:** Clicking one player on the globe now requests a sync directly from that player instead of pinging everyone on your friends list.
+- **Improved Battle.net friend discovery across WoW: Forever builds:** Friends on other versions of World of Warcraft are still skipped without accidentally dropping Forever friends if Blizzard changes the Forever client identifier across patches.
 
 ### Bug Fixes
-- **Fixed a bug where** shared items could lose their original Auction House scan time when received, reloaded, or passed across midnight – every item now keeps the time it was actually scanned, and older relayed prices cannot overwrite newer local scans after a reload.
-- **Fixed a bug where** a full scan could send items twice through single-item updates while Auctionator finished saving the scan.
-- **Fixed a bug where** fast multi-packet Battle.net transfers could drop earlier packets and lose prices.
-- **Fixed a bug where** one Battle.net friend logging off mid-transfer could block every other friend behind them in the queue.
-- **Fixed a bug where** Battle.net friends also in the hidden channel appeared twice and received duplicate updates.
-- **Fixed a bug where** clicking **Share Now** on an older scan could stamp stale prices as brand new.
-- **Fixed a bug where** switching to **Guild** or **Off** left old packets queued instead of stopping right away.
-- **Fixed a bug where** peer medallions on the back of the 3D globe drifted away from their connecting lines.
-- **Fixed a bug where** joining or reordering channels during restricted combat or dungeon moments could trigger chat errors, and muted players could still send updates over Battle.net.
-- **Fixed a bug where** the 3D globe footer showed *"Awaiting allies on Off... Drag globe to spin or click Ping Allies."* when price sharing was turned off – it now clearly states that price sharing is turned off (and shows clear status messages when paused or not in a guild), hides old peer dots while off, and disables **Ping Allies** until sharing is turned back on.
+- **Fixed a bug where** shared items could lose their original Auction House scan time when inserted into another player's database, reloaded, or passed across midnight – every item (from both full scans and single-item searches) now keeps the time it was actually scanned off the Auction House so older relayed prices never look fresh or overwrite newer local scans after a `/reload`.
+- **Fixed a bug where** fast multi-packet Battle.net transfers could cancel an earlier packet while it was still saving, silently losing prices from the burst.
+- **Fixed a bug where** one Battle.net friend logging off mid-transfer could jam the Battle.net queue and block every other friend behind them until you clicked **Stop** or reloaded.
+- **Fixed a bug where** a Battle.net friend who was also on the hidden channel showed up twice in **Online Allies** and on the globe, causing your addon to send the same prices twice over both Battle.net and the slower channel.
+- **Fixed a bug where** a full Auctionator scan could broadcast items twice – once through single-item price checks while Auctionator was still saving the scan, and again when the full scan finished.
+- **Fixed a bug where** clicking **Share Now** hours after an older scan could stamp those stale prices as brand new and overwrite a friend's fresher prices.
+- **Fixed a bug where** switching to **Guild** or **Off** left old packets queued (or still sending over Battle.net) instead of stopping immediately.
+- **Fixed a bug where** peer icons near the back of the rotating **Sync Globe** drifted away from the ends of their connecting lines.
+- **Fixed a bug where** the **Sync Globe** footer still said *"Awaiting allies on Off... Drag globe to spin or click Ping Allies."* when price sharing was turned off – it now clearly states when sharing is off, paused, or has no guild, hides stale ally dots while off, and disables **Ping Allies** until sharing is turned back on.
+- **Fixed a bug where** joining or reordering channels during restricted combat, PvP, or dungeon moments could throw chat errors, muted players could still send updates over Battle.net, and repeat sync requests on the hidden channel could skip their cooldown on larger updates.
+
+### Update Notes
+- Run `/reload` (or restart World of Warcraft) after updating so the new timestamp tracking and smoother background sync take effect cleanly.
 
 ## v0.7.6
 
