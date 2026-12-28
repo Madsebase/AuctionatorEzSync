@@ -803,10 +803,15 @@ function MapUI:SyncPeers()
     end
 
     self.peerByName = {}
+    local lbl = (AS.Transport and (AS.Transport:StatusLabel())) or "network"
+    local isOff = (lbl == "Off")
     local total = #peers
-    local n = math.min(total, MAX_NODES)
+    local n = isOff and 0 or math.min(total, MAX_NODES)
     self.activeCount = n
-    self.overflowCount = math.max(0, total - n)
+    self.overflowCount = isOff and 0 or math.max(0, total - n)
+    if self.pingBtn and self.pingBtn.SetEnabled then
+        self.pingBtn:SetEnabled(not isOff)
+    end
 
     for i = 1, MAX_NODES do
         local node = self.peerNodes[i]
@@ -849,8 +854,19 @@ function MapUI:SyncPeers()
 
     if self.emptyText then
         if n == 0 then
-            local lbl = AS.Transport and (AS.Transport:StatusLabel()) or "network"
-            self.emptyText:SetText("Awaiting allies on " .. tostring(lbl) .. "... Drag globe to spin or click Ping Allies.")
+            if isOff then
+                self.emptyText:SetText("Price sharing is turned off. Select Auto, BNet, or Guild above to reconnect.")
+            elseif lbl:sub(1, 7) == "Paused:" then
+                self.emptyText:SetText("Price sharing paused (" .. lbl:sub(8):gsub("^%s+", "") .. "). Drag globe to spin.")
+            elseif lbl == "No Guild" then
+                self.emptyText:SetText("Not in a guild. Select Auto or BNet above to connect.")
+            elseif lbl == "BNet (awaiting friends)" then
+                self.emptyText:SetText("Waiting for Battle.net friends running EzSync... Drag globe to spin or click Ping Allies.")
+            elseif lbl == "Connecting..." then
+                self.emptyText:SetText("Connecting to sync network... Drag globe to spin.")
+            else
+                self.emptyText:SetText("Awaiting allies on " .. tostring(lbl) .. "... Drag globe to spin or click Ping Allies.")
+            end
             self.emptyText:Show()
         elseif self.overflowCount > 0 then
             self.emptyText:SetText(string.format("Showing %d of %d allies (+%d more) – drag globe to spin", n, total, self.overflowCount))
@@ -1049,11 +1065,14 @@ function MapUI:Create(parent)
     pingBtn:SetPoint("BOTTOMRIGHT", 0, 2)
     if pingBtn.SetText then pingBtn:SetText("Ping Allies") end
     pingBtn:SetScript("OnClick", function()
+        local lbl = AS.Transport and (AS.Transport:StatusLabel())
+        if lbl == "Off" then return end
         MapUI:SpawnRipple(0, 0, 0.52, 0.78, 1.0, 1.05)
         if AS.Transport then
             AS.Transport:SendPresence(true)
         end
     end)
+    self.pingBtn = pingBtn
 
     canvas:SetScript("OnUpdate", function(_, dt)
         MapUI:Step(dt)
@@ -1071,6 +1090,18 @@ AS:RegisterCallback("NET_FX", function(dir, peerName, kind, count)
 end)
 
 AS:RegisterCallback("PEERS_UPDATED", function()
+    if MapUI.canvas and MapUI.canvas:IsVisible() then
+        MapUI:SyncPeers()
+    end
+end)
+
+AS:RegisterCallback("SETTINGS_CHANGED", function()
+    if MapUI.canvas and MapUI.canvas:IsVisible() then
+        MapUI:SyncPeers()
+    end
+end)
+
+AS:RegisterCallback("HOUSE_CHANGED", function()
     if MapUI.canvas and MapUI.canvas:IsVisible() then
         MapUI:SyncPeers()
     end

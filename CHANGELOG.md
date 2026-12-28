@@ -1,0 +1,28 @@
+# Changelog
+
+## Unreleased
+
+### Bug Fixes
+- **Fixed a bug where** the 3D globe footer showed *"Awaiting allies on Off... Drag globe to spin or click Ping Allies."* when price sharing was turned off – it now clearly states that price sharing is turned off (and shows clear status messages when paused or not in a guild), hides old peer dots while off, and disables **Ping Allies** until sharing is turned back on.
+
+## v0.7.6
+
+### Bug Fixes
+- **Fixed a bug where** reordering your chat channels in-game could make the addon try to post into General chat instead of its own hidden channel – you can now freely drag the addon channel wherever you want in your channel list.
+
+### Improvements
+- **Changed the addon channel to join a few seconds after login** so default zone channels (such as General and Trade) keep the top slots and the addon channel lands neatly at the bottom of your list.
+
+## v0.7.5
+
+### Improvements
+- **Improved automatic price sharing:** Friends and allies now exchange only the prices that differ after login, when new players come online, and every 5 minutes in the background – no manual **Push DB** click needed.
+- **Improved Battle.net friend discovery:** Friends playing other versions of World of Warcraft are now skipped, and looking for new addon users no longer slows down active price transfers.
+- **Improved Export safety:** **Export** now copies only today's scanned prices with a safe size limit so exporting from a very large Auctionator database does not freeze your game.
+- **Improved stats tracking across characters:** Lifetime totals and recent scan stats are now kept separate per realm and faction instead of mixing together.
+
+### Bug Fixes
+- **Fixed a bug where** another player with a fast system clock could overwrite your own fresh Auction House scan.
+- **Fixed a bug where** Battle.net packets sent during a session were not counted on the **Live Feed** packets card.
+- **Fixed a bug where** long character surnames could overlap columns in the **Ledger & KPIs** tab or spill outside summary cards at smaller window sizes.
+- **Fixed a bug where** a slow loading screen could leave a Battle.net friend stuck on the slower backup encoding for the rest of the session.

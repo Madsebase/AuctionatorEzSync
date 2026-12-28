@@ -135,6 +135,7 @@ def make_peer(
         w.SetJustifyH = noop
         w.SetWordWrap = noop
         w.SetClipsChildren = noop
+        w.SetEnabled = noop
         w.SetColorTexture = noop
         w.SetMultiLine = noop
         w.SetAutoFocus = noop
@@ -782,6 +783,16 @@ def test_5_ui_smoke():
     assert ns.UI.visiblePeerRows == 29, f"max visiblePeerRows={ns.UI.visiblePeerRows}"
 
     ns.UI.SelectTab(ns.UI, "map")
+
+    # Globe wording & hidden peers when sharing is turned Off
+    ns.db.settings.mode = "off"
+    ns.Fire(ns, "SETTINGS_CHANGED")
+    assert ns.MapUI.activeCount == 0, f"Expected 0 active peers when Off, got {ns.MapUI.activeCount}"
+    off_txt = ns.MapUI.emptyText.GetText(ns.MapUI.emptyText)
+    assert "turned off" in off_txt and "Awaiting allies on Off" not in off_txt, f"Bad Off wording: {off_txt}"
+    ns.db.settings.mode = "auto"
+    ns.Fire(ns, "SETTINGS_CHANGED")
+
     ns.UI.ShowExport(ns.UI)
     assert ns.UI.importFrame.IsShown(ns.UI.importFrame) is True
     exp_text = ns.UI.importFrame._edit.GetText(ns.UI.importFrame._edit)
