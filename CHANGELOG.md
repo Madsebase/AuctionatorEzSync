@@ -5,6 +5,7 @@
 ### New Features
 - **Added latest data timestamps per player:** The **Online Allies** list and the globe tooltip now show the exact time of the most recent prices received from each person.
 - **Added a Recent Syncs card on Price Stats:** See the latest incoming and outgoing price syncs at a glance, grouped cleanly with timestamps, player names, item counts, and connection type.
+- **Added most recent sync time in the status bar and `/ezsync status`:** You can now see when the last sync happened right in the top bar, in `/ezsync status`, and after reloading your UI.
 
 ### Improvements
 - **Eliminated frame stutters on large databases:** Heavy background work (checking your database, preparing updates, and saving incoming prices) is now spread gently across frames instead of running all at once, removing the sharp CPU spikes on 60k+ item databases.

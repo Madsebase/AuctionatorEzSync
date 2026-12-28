@@ -552,14 +552,17 @@ function UI:Create()
     ribbon:SetPoint("TOPRIGHT", -14, -27)
     leatherBox(ribbon, 0.85, 0.56, 0.44, 0.24)
 
-    local marketLbl = ribbon:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    marketLbl:SetPoint("LEFT", 10, 0)
-    marketLbl:SetTextColor(0.95, 0.86, 0.64, 1)
-    f._marketLbl = marketLbl
-
     local statusTxt = ribbon:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     statusTxt:SetPoint("RIGHT", -10, 0)
     f._statusTxt = statusTxt
+
+    local marketLbl = ribbon:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    marketLbl:SetPoint("LEFT", 10, 0)
+    marketLbl:SetPoint("RIGHT", statusTxt, "LEFT", -8, 0)
+    if marketLbl.SetJustifyH then marketLbl:SetJustifyH("LEFT") end
+    if marketLbl.SetWordWrap then marketLbl:SetWordWrap(false) end
+    marketLbl:SetTextColor(0.95, 0.86, 0.64, 1)
+    f._marketLbl = marketLbl
 
     -- Content page region
     local pageTop = -56
@@ -892,7 +895,9 @@ function UI:Refresh()
     local s = AS.db and AS.db.settings or {}
     local q = t and t:QueueInfo() or { queued = 0, batchTotal = 0, batchSent = 0, activeEncoding = "ascii" }
 
-    f._marketLbl:SetText(string.format("Realm: |cffffd100%s|r", tostring(AS.marketKey or "?")))
+    local lastTs = AS:LastSyncAt()
+    local lastSyncStr = lastTs and (AS.ClockText(lastTs) .. " (" .. AS.RelAge(lastTs, true) .. ")") or "Never"
+    f._marketLbl:SetText(string.format("Realm: |cffffd100%s|r  |cff8c7e64·|r  Last sync: |cffe6f2ff%s|r", tostring(AS.marketKey or "?"), lastSyncStr))
 
     local curMode = s.mode or "auto"
     if curMode == "realm" then curMode = "auto" end
@@ -1016,7 +1021,11 @@ function UI:Refresh()
     if f._syncRows then
         if #syncs == 0 then
             f._syncRows[1]:SetTextColor(0.80, 0.72, 0.56, 1)
-            f._syncRows[1]:SetText("No syncs yet – waiting for online players")
+            if lastTs then
+                f._syncRows[1]:SetText("Last sync: " .. AS.ClockText(lastTs, true) .. " (" .. AS.RelAge(lastTs, true) .. ")")
+            else
+                f._syncRows[1]:SetText("No syncs yet – waiting for online players")
+            end
             f._syncRows[1]:Show()
             for i = 2, #f._syncRows do f._syncRows[i]:Hide() end
         else

@@ -155,6 +155,7 @@ local function newMetricsBucket()
         totalPacketsRecv = 0,
         localFullScans = 0,
         lastLocalScanAt = 0,
+        lastSyncAt = 0,
         lastScan = nil,       -- { ts, items, packets, enc }
         lastRecv = nil,       -- { ts, sender, applied, total, bytes, enc }
     }
@@ -175,6 +176,7 @@ function AS:Metrics()
                 totalPacketsRecv = old.totalPacketsRecv or 0,
                 localFullScans = old.localFullScans or 0,
                 lastLocalScanAt = old.lastLocalScanAt or 0,
+                lastSyncAt = old.lastSyncAt or (old.lastRecv and old.lastRecv.ts) or 0,
                 lastScan = old.lastScan,
                 lastRecv = old.lastRecv,
             }
@@ -186,6 +188,21 @@ function AS:Metrics()
         self.db.metricsByMarket[key] = bucket
     end
     return bucket
+end
+
+function AS:LastSyncAt()
+    local latest = 0
+    local t = self.Transport
+    if t and t.recentSyncs and t.recentSyncs[1] and t.recentSyncs[1].ts then
+        latest = math.max(latest, t.recentSyncs[1].ts)
+    end
+    local m = self:Metrics()
+    if m then
+        if (m.lastSyncAt or 0) > latest then latest = m.lastSyncAt end
+        local lr = m.lastRecv
+        if type(lr) == "table" and (lr.ts or 0) > latest then latest = lr.ts end
+    end
+    return latest > 0 and latest or nil
 end
 
 ---------------------------------------------------------------------------

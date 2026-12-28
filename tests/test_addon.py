@@ -1667,6 +1667,13 @@ def test_13_zero_stutter_async_61k():
     peer_info = ns.Transport.peers["Sacerdote Paccalode"]
     assert peer_info is not None and peer_info.via == "bnet"
 
+    # Verify persistent LastSyncAt() and /ezsync status output
+    assert ns.LastSyncAt(ns) is not None, "LastSyncAt() should return timestamp after sync!"
+    p["state"]["printed"].clear()
+    lua.globals().SlashCmdList.AUCTIONATOREZSYNC("status")
+    status_out = "\n".join(str(x) for x in p["state"]["printed"])
+    assert "lastSync=" in status_out and "lastSync=never" not in status_out, f"Missing lastSync timestamp in status: {status_out}"
+
     # Smoke-render all 3 renamed tabs (Sync Globe / Live Activity / Price Stats)
     ns.UI.Show(ns.UI)
     ns.UI.SelectTab(ns.UI, "live")

@@ -97,6 +97,8 @@ local function clock() return GetTime and GetTime() or time() end
 local function recordSync(dir, peer, items, via)
     if not items or items <= 0 then return end
     local t = now()
+    local m = AS:Metrics()
+    if m then m.lastSyncAt = t end
     local list = Transport.recentSyncs
     local top = list[1]
     if top and top.dir == dir and top.peer == peer and top.via == via and (t - (top.ts or 0)) <= 30 then
@@ -1509,9 +1511,11 @@ end
 
 function Transport:Report()
     local s = self.stats
-    AS:Print(string.format("peers=%d sent=%d recv=%d applied=%d outliers=%d muted=%d probes=%d/%d",
+    local lastTs = AS:LastSyncAt()
+    local lastStr = lastTs and (AS.ClockText(lastTs, true) .. " (" .. AS.RelAge(lastTs, true) .. ")") or "never"
+    AS:Print(string.format("peers=%d sent=%d recv=%d applied=%d outliers=%d muted=%d probes=%d/%d | lastSync=%s",
         #self:GetOnlinePeers(), s.sent, s.received, s.applied, s.droppedOutlier, s.muted,
-        s.probesPassed, s.probesFailed))
+        s.probesPassed, s.probesFailed, lastStr))
 end
 
 AS:On("PLAYER_LOGIN", function()
