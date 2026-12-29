@@ -3,7 +3,7 @@ local ADDON_NAME, AS = ...
 _G.AuctionatorEzSync = AS
 
 AS.name = ADDON_NAME
-AS.version = "0.8.0"
+AS.version = "0.8.1"
 AS.MAX_AGE_SECONDS = 6 * 3600
 AS.FRAME_BUDGET_MS = 3.0
 local profFn = rawget(_G, "debugprofilestop")
