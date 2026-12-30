@@ -226,6 +226,17 @@ function AS:LastSyncAt()
     return latest > 0 and latest or nil
 end
 
+function AS:FullScanBaselineAt()
+    local m = self:Metrics()
+    if not m then return nil, false end
+    local localTs = m.lastLocalScanAt or 0
+    local baseTs = m.dbBaselineTs or 0
+    local best = math.max(localTs, baseTs)
+    if best <= 0 then return nil, false end
+    local isOwn = (localTs >= baseTs and localTs > 0) or (m.dbBaselineOwn == true)
+    return best, isOwn
+end
+
 ---------------------------------------------------------------------------
 -- Event dispatcher & internal pub/sub bus
 ---------------------------------------------------------------------------
@@ -345,6 +356,23 @@ function AS.RelAge(ts, verbose)
         s = math.floor(d / 3600) .. "h"
     end
     return verbose and (s .. " ago") or s
+end
+
+function AS.FmtPreciseAge(ts)
+    if type(ts) ~= "number" or ts <= 0 then return nil end
+    local d = math.max(0, time() - ts)
+    if d >= 86400 then return nil end
+    if d < 15 then return "just now" end
+    if d < 60 then return "< 1m ago" end
+    if d < 3600 then
+        return math.floor(d / 60) .. "m ago"
+    end
+    local h = math.floor(d / 3600)
+    local mins = math.floor((d % 3600) / 60)
+    if mins > 0 then
+        return h .. "h " .. mins .. "m ago"
+    end
+    return h .. "h ago"
 end
 
 function AS.ClockText(ts, withSec)

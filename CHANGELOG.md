@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### New Features
+- **Added an EzSync freshness badge inside the Auction House window** showing how old your full database scan is (color-coded green under 2 hours, yellow for 2–6 hours, red over 6 hours) so you know right away whether you need to run a Full Scan – hover it to see full scan age, latest sync time, status, and online allies, or click it to open Auctionator EzSync.
+- **Added exact Auction Age on item tooltips:** For items scanned today, Auctionator's tooltip *Auction Age* line now shows the real time since the item was scanned (such as *14m ago* or *2h 10m ago*) instead of *0 days*, while respecting Auctionator's own tooltip toggle and falling back to days for older scans.
+
+### Improvements
+- **Changed random-enchant labels on Price Stats to show real names:** Items in **Latest Received Prices** now show readable WoW: Forever suffix names (such as *of the Whale* or *of Frozen Wrath*) instead of raw `[gr:XX]` tags, making it clear why different rolls of the same base item vary widely in price – with zero slowdown to syncing.
+
 ## v0.8.1
 
 ### Bug Fixes

@@ -1942,6 +1942,113 @@ def test_14_preserve_real_ah_timestamps():
     print("  OK: Real AH scan timestamps preserved across relay, reload, single override, and midnight!")
 
 
+def test_15_tooltip_age_ah_badge_and_suffix_names():
+    print("[Test 15] Tooltip exact Auction Age, AH window freshness badge, & Forever suffix names...")
+    t_now = 1766520000
+    p = make_peer("TipBadge", now_ts=t_now)
+    lua = p["lua"]
+    g = lua.globals()
+
+    # Track tooltip AddDoubleLine calls & Auctionator Age toggle
+    tt_lines = []
+    age_enabled = {"v": True}
+    g._py_tt_add = lambda left, right: tt_lines.append((str(left), str(right)))
+    g._py_age_cfg = lambda: age_enabled["v"]
+    g.AUCTIONATOR_L_AUCTION_AGE = "Auction Age"
+    g.AUCTIONATOR_L_X_DAYS = "%s days"
+    g.Auctionator.Constants.SCAN_DAY_0 = t_now - 86400 - 43200  # midday on day 1
+    g.AuctionHouseFrame = g.CreateFrame("Frame", "AuctionHouseFrame", g.UIParent)
+    g.Auctionator.Config = lua.table(Options=lua.table(AUCTION_AGE_TOOLTIPS="auction_age_tooltips"))
+    g.Auctionator.Tooltip = lua.table()
+    g.Auctionator.Utilities = lua.table(
+        SuffixesToLabel=lua.table(**{"of the Whale": 6, "of Frozen Wrath": 42})
+    )
+    lua.execute("""
+        GameTooltip.AddDoubleLine = function(_self, l, r) _py_tt_add(l, r) end
+        Auctionator.Config.Get = function(_opt) return _py_age_cfg() end
+        Auctionator.Tooltip.AddAuctionAgeTip = function(tt, age, _price, _unk)
+            if not Auctionator.Config.Get(Auctionator.Config.Options.AUCTION_AGE_TOOLTIPS) then return end
+            if age ~= nil then
+                tt:AddDoubleLine(AUCTIONATOR_L_AUCTION_AGE, string.format(AUCTIONATOR_L_X_DAYS, tostring(age)))
+            end
+        end
+        Auctionator.Tooltip.ShowTipWithPricingDBKey = function(tt, dbKeys, _link, _cnt)
+            local age = (dbKeys[1] == "old") and 2 or 0
+            Auctionator.Tooltip.AddAuctionAgeTip(tt, age, 5000, false)
+        end
+    """)
+
+    p["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    p["fire_event"]("PLAYER_LOGIN")
+    ns = p["ns"]
+    ns.Bridge.AttachTooltipHook(ns.Bridge)
+
+    # Seed bulk baseline 18m ago and a single-item override 3m ago
+    m = ns.Metrics(ns)
+    m.dbBaselineTs = t_now - (18 * 60)
+    m.dbBaselineOwn = True
+    m.scanOverrides["gr:14170:42"] = (t_now - (3 * 60)) // 60
+
+    # 1a) Bulk item scanned today -> exact "18m ago"
+    tt_lines.clear()
+    g.Auctionator.Tooltip.ShowTipWithPricingDBKey(g.GameTooltip, lua.table_from(["12345"]), "item:12345", 1)
+    assert len(tt_lines) == 1 and "18m ago" in tt_lines[0][1], f"Expected 18m ago tooltip, got {tt_lines}"
+
+    # 1b) Single-item override -> exact "3m ago"
+    tt_lines.clear()
+    g.Auctionator.Tooltip.ShowTipWithPricingDBKey(g.GameTooltip, lua.table_from(["gr:14170:42"]), "item:14170", 1)
+    assert len(tt_lines) == 1 and "3m ago" in tt_lines[0][1], f"Expected 3m ago override tooltip, got {tt_lines}"
+
+    # 1c) Older item (2 days) -> falls back to Auctionator's "2 days"
+    tt_lines.clear()
+    g.Auctionator.Tooltip.ShowTipWithPricingDBKey(g.GameTooltip, lua.table_from(["old"]), "item:999", 1)
+    assert len(tt_lines) == 1 and "2 days" in tt_lines[0][1], f"Expected 2 days fallback, got {tt_lines}"
+
+    # 1d) Respects Auctionator's AUCTION_AGE_TOOLTIPS toggle
+    age_enabled["v"] = False
+    tt_lines.clear()
+    g.Auctionator.Tooltip.ShowTipWithPricingDBKey(g.GameTooltip, lua.table_from(["12345"]), "item:12345", 1)
+    assert len(tt_lines) == 0, f"Expected no tooltip line when toggle off, got {tt_lines}"
+
+    # 2) AH window freshness badge tracks dbBaselineTs (NOT single-item lastSyncAt)
+    m.dbBaselineTs = t_now - 7200  # exactly 2h ago
+    m.lastLocalScanAt = 0
+    m.lastSyncAt = t_now - 10  # recent 1-item sync must NOT fool the DB freshness badge!
+    p["state"]["npc_faction"] = "Horde"
+    p["fire_event"]("AUCTION_HOUSE_SHOW")
+    badge = ns.UI.ahBadge
+    assert badge is not None, "AH freshness badge did not attach on AUCTION_HOUSE_SHOW!"
+    b_txt = badge._text.GetText(badge._text)
+    assert "EzSync DB: 2h ago" == b_txt, f"Expected 'EzSync DB: 2h ago', got '{b_txt}'"
+
+    # Click badge toggles EzSync window
+    on_click = badge.GetScript(badge, "OnClick")
+    assert on_click is not None
+    on_click(badge)
+    assert ns.UI.frame.IsShown(ns.UI.frame) is True, "Clicking AH badge should open EzSync window!"
+
+    # Neutral AH pauses badge
+    ns.atNeutralAH = True
+    ns.Fire(ns, "HOUSE_CHANGED", True)
+    assert "Paused (Neutral AH)" in badge._text.GetText(badge._text)
+    ns.atNeutralAH = False
+    ns.Fire(ns, "HOUSE_CHANGED", False)
+
+    # 3) Price Stats renders localized Forever suffix names instead of [gr:XX]
+    ns.Bridge.recentPrices = lua.table_from([
+        lua.table(id=14170, keyKind=1, keyExtra=6, price=12000, qty=1, sender="Pal", ts=t_now - 60),
+        lua.table(id=14170, keyKind=1, keyExtra=42, price=450000, qty=1, sender="Pal", ts=t_now - 60),
+    ])
+    ns.UI.SelectTab(ns.UI, "kpi")
+    ns.UI.Refresh(ns.UI)
+    r1_txt = ns.UI.priceRows[1]._item.GetText(ns.UI.priceRows[1]._item)
+    r2_txt = ns.UI.priceRows[2]._item.GetText(ns.UI.priceRows[2]._item)
+    assert "of the Whale" in r1_txt and "[gr:6]" not in r1_txt, f"Bad suffix row 1: {r1_txt}"
+    assert "of Frozen Wrath" in r2_txt and "[gr:42]" not in r2_txt, f"Bad suffix row 2: {r2_txt}"
+
+    print("  OK: Tooltip exact age, AH freshness badge, and Forever suffix names verified!")
+
+
 def main():
     test_1_codec_fuzz()
     test_2_two_peer_process_scan_presence_and_kpi()
@@ -1957,7 +2064,8 @@ def main():
     test_12_auto_two_way_sync()
     test_13_zero_stutter_async_61k()
     test_14_preserve_real_ah_timestamps()
-    print("\nALL 14 TESTS PASSED.")
+    test_15_tooltip_age_ah_badge_and_suffix_names()
+    print("\nALL 15 TESTS PASSED.")
 
 
 if __name__ == "__main__":

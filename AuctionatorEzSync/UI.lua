@@ -8,6 +8,7 @@ local _, AS = ...
 local UI = {
     frame = nil,
     importFrame = nil,
+    ahBadge = nil,
     activeTab = "map",
     peerRows = {},
     feedRows = {},
@@ -107,6 +108,34 @@ local function fmtMoney(copper)
     return table.concat(parts, " ")
 end
 
+local suffixCache = nil
+local suffixCacheCount = 0
+
+local function resolveSuffixLabel(index)
+    if type(index) ~= "number" then return nil end
+    local Auc = AS.GetAuctionator()
+    local utils = Auc and Auc.Utilities
+    if utils and type(utils.SuffixesToLabel) == "table" then
+        if not suffixCache or suffixCacheCount == 0 then
+            suffixCache = {}
+            suffixCacheCount = 0
+            for suf, idx in pairs(utils.SuffixesToLabel) do
+                if type(suf) == "string" and suf ~= "" and type(idx) == "number" then
+                    suffixCache[idx] = suf
+                    suffixCacheCount = suffixCacheCount + 1
+                end
+            end
+        end
+        if suffixCache and suffixCache[index] then
+            return suffixCache[index]
+        end
+    end
+    if utils and type(utils.SuffixLabels) == "table" and type(utils.SuffixLabels[index]) == "string" then
+        return utils.SuffixLabels[index]
+    end
+    return nil
+end
+
 local function resolveItemLabel(entry)
     local id = entry.id
     local name = nil
@@ -119,9 +148,14 @@ local function resolveItemLabel(entry)
     end
     local label = name or ("Item #" .. tostring(id))
     if entry.keyKind == 1 then
-        label = label .. " |cff88aaff[gr:" .. tostring(entry.keyExtra or 0) .. "]|r"
+        local suf = resolveSuffixLabel(entry.keyExtra)
+        if suf then
+            label = label .. " |cff88aaff" .. suf .. "|r"
+        else
+            label = label .. " |cff88aaff(Random #" .. tostring(entry.keyExtra or 0) .. ")|r"
+        end
     elseif entry.keyKind == 2 then
-        label = label .. " |cff88aaff[g:" .. tostring(entry.keyExtra or 0) .. "]|r"
+        label = label .. " |cff88aaff(ilvl " .. tostring(entry.keyExtra or 0) .. ")|r"
     end
     return label
 end
@@ -1098,9 +1132,141 @@ function UI:Toggle()
     end
 end
 
+---------------------------------------------------------------------------
+-- Compact Auction House freshness badge (tracks full DB scan, not single syncs)
+---------------------------------------------------------------------------
+function UI:UpdateAHBadge()
+    local b = self.ahBadge
+    if not b or not b:IsShown() then return end
+    local baseTs = AS:FullScanBaselineAt()
+    local mode = (AS.db and AS.db.settings and AS.db.settings.mode) or "auto"
+    local t = time()
+    local r, g, bc, label
+    if AS:IsNeutralAH() then
+        r, g, bc = 1.0, 0.72, 0.25
+        label = "EzSync: Paused (Neutral AH)"
+    elseif mode == "off" then
+        r, g, bc = 0.60, 0.58, 0.54
+        label = "EzSync: Off"
+    elseif baseTs and (t - baseTs) < 7200 then
+        r, g, bc = 0.34, 0.92, 0.54
+        label = "EzSync DB: " .. (AS.FmtPreciseAge(baseTs) or "just now")
+    elseif baseTs and (t - baseTs) <= AS.MAX_AGE_SECONDS then
+        r, g, bc = 1.0, 0.80, 0.28
+        label = "EzSync DB: " .. (AS.FmtPreciseAge(baseTs) or AS.RelAge(baseTs, true))
+    elseif baseTs then
+        r, g, bc = 1.0, 0.48, 0.34
+        label = "EzSync DB: " .. AS.RelAge(baseTs, true)
+    else
+        r, g, bc = 1.0, 0.48, 0.34
+        label = "EzSync DB: No scan"
+    end
+    b._dot:SetColorTexture(r, g, bc, 1)
+    b._text:SetText(label)
+    if b._text.GetStringWidth then
+        local w = b._text:GetStringWidth() or 120
+        b:SetWidth(math.max(125, math.min(220, w + 26)))
+    end
+end
+
+function UI:AttachAHBadge()
+    if self.ahBadge then
+        self:UpdateAHBadge()
+        return self.ahBadge
+    end
+    local ahFrame = rawget(_G, "AuctionHouseFrame")
+    if not ahFrame then return nil end
+
+    local btn = CreateFrame("Button", "AuctionatorEzSyncAHBadge", ahFrame, BACKDROP_TEMPLATE)
+    btn:SetSize(156, 19)
+    btn:SetPoint("TOPRIGHT", ahFrame, "TOPRIGHT", -28, -3)
+    if ahFrame.GetFrameLevel and btn.SetFrameLevel then
+        btn:SetFrameLevel((ahFrame:GetFrameLevel() or 1) + 10)
+    end
+    leatherBox(btn, 0.92, 0.72, 0.58, 0.30)
+
+    local dot = btn:CreateTexture(nil, "OVERLAY")
+    dot:SetSize(7, 7)
+    dot:SetPoint("LEFT", 7, 0)
+    dot:SetColorTexture(0.60, 0.58, 0.54, 1)
+
+    local txt = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    txt:SetPoint("LEFT", dot, "RIGHT", 5, 0)
+    txt:SetTextColor(0.95, 0.90, 0.78, 1)
+    txt:SetText("EzSync DB: No scan")
+
+    btn._dot = dot
+    btn._text = txt
+
+    btn:SetScript("OnClick", function()
+        UI:Toggle()
+    end)
+    btn:SetScript("OnEnter", function(selfBtn)
+        if not (GameTooltip and GameTooltip.SetOwner) then return end
+        GameTooltip:SetOwner(selfBtn, "ANCHOR_BOTTOMLEFT")
+        GameTooltip:AddLine("Auctionator EzSync  v" .. AS.version, 1.0, 0.82, 0.0)
+        local baseTs, isOwn = AS:FullScanBaselineAt()
+        if baseTs then
+            local age = AS.FmtPreciseAge(baseTs) or AS.RelAge(baseTs, true)
+            local src = isOwn and "Your scan" or "Synced"
+            GameTooltip:AddDoubleLine("Full DB Scan:", AS.ClockText(baseTs, true) .. " (" .. age .. ") – " .. src, 0.82, 0.76, 0.62, 1, 1, 1)
+        else
+            GameTooltip:AddDoubleLine("Full DB Scan:", "None yet", 0.82, 0.76, 0.62, 1.0, 0.55, 0.35)
+        end
+        local lastSync = AS:LastSyncAt()
+        if lastSync then
+            GameTooltip:AddDoubleLine("Latest Sync:", AS.ClockText(lastSync, true) .. " (" .. AS.RelAge(lastSync, true) .. ")", 0.82, 0.76, 0.62, 0.52, 0.92, 0.70)
+        else
+            GameTooltip:AddDoubleLine("Latest Sync:", "Never", 0.82, 0.76, 0.62, 0.76, 0.70, 0.56)
+        end
+        if AS.Transport then
+            local statusText = AS.Transport:StatusLabel()
+            local peers = AS.Transport:GetOnlinePeers()
+            GameTooltip:AddDoubleLine("Status:", tostring(statusText), 0.82, 0.76, 0.62, 0.95, 0.88, 0.70)
+            GameTooltip:AddDoubleLine("Online Allies:", tostring(#peers), 0.82, 0.76, 0.62, 1, 1, 1)
+        end
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine("Click to open Auctionator EzSync.", 0.62, 0.80, 1.0)
+        GameTooltip:Show()
+    end)
+    btn:SetScript("OnLeave", function()
+        if GameTooltip and GameTooltip.Hide then GameTooltip:Hide() end
+    end)
+
+    local acc = 0
+    btn:SetScript("OnUpdate", function(_, dt)
+        acc = acc + dt
+        if acc >= 15.0 then
+            acc = 0
+            UI:UpdateAHBadge()
+        end
+    end)
+    btn:SetScript("OnShow", function()
+        UI:UpdateAHBadge()
+    end)
+
+    self.ahBadge = btn
+    self:UpdateAHBadge()
+    return btn
+end
+
+AS:On("AUCTION_HOUSE_SHOW", function()
+    UI:AttachAHBadge()
+end)
+
+AS:On("PLAYER_INTERACTION_MANAGER_FRAME_SHOW", function(iType)
+    local pit = Enum and rawget(Enum, "PlayerInteractionType")
+    if pit and iType == pit.Auctioneer then
+        UI:AttachAHBadge()
+    end
+end)
+
 UI.refreshPending = false
 
 function UI:ScheduleRefresh()
+    if self.ahBadge and self.ahBadge:IsShown() then
+        self:UpdateAHBadge()
+    end
     if not self.frame or not self.frame:IsShown() then return end
     if C_Timer and C_Timer.After then
         if self.refreshPending then return end

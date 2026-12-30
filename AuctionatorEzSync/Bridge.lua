@@ -16,6 +16,7 @@ local Bridge = {
     lastDbCountVer = -1,
     lastDbCountAt = 0,
     lastScanFinishedAt = 0,
+    tooltipHooked = false,
 }
 AS.Bridge = Bridge
 
@@ -269,6 +270,74 @@ local function onHookedSetPrice(_, dbKey, buyoutPrice, available)
     end
 end
 
+function Bridge:GetItemScanTimestamp(dbKey)
+    if type(dbKey) ~= "string" or AS.IsSecret(dbKey) then return nil end
+    local t = now()
+    local meta = self.localMeta[dbKey]
+    if meta and type(meta.ts) == "number" and meta.ts > 0 and meta.ts <= t then
+        return meta.ts
+    end
+    local m = AS:Metrics()
+    if m and type(m.scanOverrides) == "table" and type(m.scanOverrides[dbKey]) == "number" then
+        local ts = m.scanOverrides[dbKey] * 60
+        if ts > 0 and ts <= t then
+            return ts
+        end
+    end
+    local baseTs = AS:FullScanBaselineAt()
+    if baseTs and baseTs <= t then
+        local baseDay = getScanDay(baseTs)
+        local todayDay = getScanDay(t)
+        if baseDay == nil or todayDay == nil or baseDay == todayDay then
+            return baseTs
+        end
+    end
+    return nil
+end
+
+local activeTooltipDBKey = nil
+
+function Bridge:AttachTooltipHook()
+    if self.tooltipHooked then return end
+    local Auc = AS.GetAuctionator()
+    local tt = Auc and Auc.Tooltip
+    if type(tt) ~= "table" or type(tt.ShowTipWithPricingDBKey) ~= "function" or type(tt.AddAuctionAgeTip) ~= "function" then
+        return
+    end
+    self.tooltipHooked = true
+
+    local origShowTip = tt.ShowTipWithPricingDBKey
+    tt.ShowTipWithPricingDBKey = function(tooltipFrame, dbKeys, itemLink, itemCount)
+        local prevKey = activeTooltipDBKey
+        activeTooltipDBKey = (type(dbKeys) == "table" and type(dbKeys[1]) == "string") and dbKeys[1] or nil
+        local ok, err = pcall(origShowTip, tooltipFrame, dbKeys, itemLink, itemCount)
+        activeTooltipDBKey = prevKey
+        if not ok then AS:Debug("tooltip: " .. tostring(err)) end
+    end
+
+    local origAddAge = tt.AddAuctionAgeTip
+    tt.AddAuctionAgeTip = function(tooltipFrame, auctionAge, auctionPrice, showUnknown)
+        if auctionAge == 0 and activeTooltipDBKey and tooltipFrame and tooltipFrame.AddDoubleLine then
+            local cfg = Auc.Config
+            local enabled = true
+            if type(cfg) == "table" and type(cfg.Get) == "function" and type(cfg.Options) == "table" and cfg.Options.AUCTION_AGE_TOOLTIPS then
+                local okCfg, val = pcall(cfg.Get, cfg.Options.AUCTION_AGE_TOOLTIPS)
+                if okCfg then enabled = (val == true) end
+            end
+            if not enabled then return end
+            local scanTs = Bridge:GetItemScanTimestamp(activeTooltipDBKey)
+            local ageStr = scanTs and AS.FmtPreciseAge(scanTs) or nil
+            if ageStr then
+                local ageLabel = rawget(_G, "AUCTIONATOR_L_AUCTION_AGE") or "Auction Age"
+                tooltipFrame:AddDoubleLine(ageLabel, "|cffffffff" .. ageStr .. "|r")
+                return
+            end
+        end
+        return origAddAge(tooltipFrame, auctionAge, auctionPrice, showUnknown)
+    end
+    AS:Debug("Hooked Auctionator tooltip age.")
+end
+
 function Bridge:Attach()
     local Auc = AS.GetAuctionator()
     if self.hooked or not Auc or not Auc.Database then return end
@@ -282,6 +351,7 @@ function Bridge:Attach()
             pcall(hooksecurefunc, Auc.Database, "SetPrice", onHookedSetPrice)
         end
     end
+    self:AttachTooltipHook()
     AS:Debug("Hooked Auctionator database.")
 end
 
