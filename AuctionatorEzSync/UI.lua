@@ -1184,11 +1184,56 @@ local function raiseBadgeLevel(btn, ahFrame)
     btn:SetFrameLevel(topLvl)
 end
 
+local function positionAHBadge(btn, ahFrame)
+    if not (btn and ahFrame) then return end
+    btn:ClearAllPoints()
+    btn:SetPoint("TOPRIGHT", ahFrame, "TOPRIGHT", -30, -2)
+    if not (ahFrame.GetChildren and ahFrame.GetRight and btn.GetLeft) then return end
+    local okR, ahRight = pcall(ahFrame.GetRight, ahFrame)
+    if not okR or type(ahRight) ~= "number" then return end
+    local ahWidth = (ahFrame.GetWidth and ahFrame:GetWidth()) or 800
+    local btnW = (btn.GetWidth and btn:GetWidth()) or 160
+    local children = { ahFrame:GetChildren() }
+    for _ = 1, 4 do
+        local bL, bR, bT, bB = btn:GetLeft(), btn:GetRight(), btn:GetTop(), btn:GetBottom()
+        if type(bL) ~= "number" or type(bR) ~= "number" or type(bT) ~= "number" or type(bB) ~= "number" then
+            return
+        end
+        local shifted = false
+        for i = 1, #children do
+            local c = children[i]
+            if c and c ~= btn and c ~= ahFrame.NineSlice and c ~= ahFrame.TitleContainer and c ~= ahFrame.CloseButton
+                and c.IsShown and c:IsShown() and c.GetLeft and c.GetRight and c.GetTop and c.GetBottom then
+                local cL, cR, cT, cB = c:GetLeft(), c:GetRight(), c:GetTop(), c:GetBottom()
+                if type(cL) == "number" and type(cR) == "number" and type(cT) == "number" and type(cB) == "number"
+                    and bL < cR and bR > cL and bB < cT and bT > cB then
+                    local newOff = (cL - ahRight) - 4
+                    if math.abs(newOff) + btnW > ahWidth * 0.48 then
+                        btn:ClearAllPoints()
+                        btn:SetPoint("TOPLEFT", ahFrame, "TOPLEFT", 66, -2)
+                        return
+                    end
+                    btn:ClearAllPoints()
+                    btn:SetPoint("TOPRIGHT", ahFrame, "TOPRIGHT", newOff, -2)
+                    shifted = true
+                    break
+                end
+            end
+        end
+        if not shifted then return end
+    end
+end
+
 function UI:AttachAHBadge()
     if self.ahBadge then
-        raiseBadgeLevel(self.ahBadge, rawget(_G, "AuctionHouseFrame"))
+        local ah = rawget(_G, "AuctionHouseFrame")
+        raiseBadgeLevel(self.ahBadge, ah)
         self.ahBadge:Show()
         self:UpdateAHBadge()
+        positionAHBadge(self.ahBadge, ah)
+        if C_Timer and C_Timer.After and ah then
+            C_Timer.After(0.1, function() positionAHBadge(self.ahBadge, ah) end)
+        end
         return self.ahBadge
     end
     local ahFrame = rawget(_G, "AuctionHouseFrame")
@@ -1246,6 +1291,11 @@ function UI:AttachAHBadge()
         else
             GameTooltip:AddDoubleLine("Latest Sync:", "Never", 0.82, 0.76, 0.62, 0.76, 0.70, 0.56)
         end
+        if AS.Bridge and AS.Bridge.CountRecentPrices then
+            local recentTotal, recentSynced = AS.Bridge:CountRecentPrices(AS.MAX_AGE_SECONDS)
+            local suffix = recentSynced > 0 and (" (" .. AS.FmtCount(recentSynced) .. " synced)") or ""
+            GameTooltip:AddDoubleLine("Fresh Prices (6h):", AS.FmtCount(recentTotal) .. " unique" .. suffix, 0.82, 0.76, 0.62, 0.52, 0.92, 0.70)
+        end
         if AS.Transport then
             local statusText = AS.Transport:StatusLabel()
             local peers = AS.Transport:GetOnlinePeers()
@@ -1278,6 +1328,10 @@ function UI:AttachAHBadge()
     self.ahBadge = btn
     btn:Show()
     self:UpdateAHBadge()
+    positionAHBadge(btn, ahFrame)
+    if C_Timer and C_Timer.After then
+        C_Timer.After(0.1, function() positionAHBadge(btn, ahFrame) end)
+    end
     return btn
 end
 

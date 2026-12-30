@@ -2453,7 +2453,77 @@ def test_16_audit_v082_sync_hardening():
     assert p13["ns"].Bridge.ApplyPeerRecords(p13["ns"].Bridge, "Import", imp_rec, p13["lua"].table(trusted=True)) == 1
     assert p13["ns"].Transport.IsMuted(p13["ns"].Transport, "Import") is False
 
-    print("  OK: All audit v0.8.2 hardening checks (#1-#13 + >500 guard) verified!")
+    # v0.8.3: Multi-peer burst accumulation (1200 + 1200 across two senders -> advances baseline)
+    pm = make_peer("MultiBurst", now_ts=t_now)
+    pm["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    pm["fire_event"]("PLAYER_LOGIN")
+    mm = pm["ns"].Metrics(pm["ns"])
+    mm.lastLocalScanAt = t_now - (13 * 3600)
+    mm.dbBaselineTs = t_now - (13 * 3600)
+    mm.dbBaselineOwn = True
+    mb_min = (t_now - 240) // 60
+    mb_a = make_records(1200, seed=1701, base_min=mb_min)
+    mb_b = make_records(1200, seed=1702, base_min=mb_min)
+    for r in mb_a:
+        r["id"] += 10000
+        r["min"] = mb_min
+    for r in mb_b:
+        r["id"] += 50000
+        r["min"] = mb_min
+    assert pm["ns"].Bridge.ApplyPeerRecords(pm["ns"].Bridge, "PeerA", to_lua_records(pm["lua"], mb_a)) == 1200
+    assert pm["ns"].Bridge.ApplyPeerRecords(pm["ns"].Bridge, "PeerB", to_lua_records(pm["lua"], mb_b)) == 1200
+    pm["run_timers"](9.0)
+    mb_ts, mb_own = pm["ns"].FullScanBaselineAt(pm["ns"])
+    assert mb_ts == mb_min * 60 and mb_own is False, f"Multi-peer burst failed: ts={mb_ts} own={mb_own}"
+
+    # v0.8.3: CountRecentPrices(6h) + AH pill tooltip line + auto-shuffle around overlapping sibling
+    tot_rec, syn_rec = pm["ns"].Bridge.CountRecentPrices(pm["ns"].Bridge, 6 * 3600)
+    assert tot_rec == 2400 and syn_rec == 2400, f"CountRecentPrices mismatch: total={tot_rec} synced={syn_rec}"
+
+    g_m = pm["lua"].globals()
+    tt_m = []
+    g_m._py_tt_m = lambda l, r: tt_m.append((str(l), str(r)))
+    g_m.GameTooltip.AddDoubleLine = pm["lua"].eval("function(_s, l, r) _py_tt_m(l, r) end")
+    ah_m = g_m.CreateFrame("Frame", "AuctionHouseFrame", g_m.UIParent)
+    ah_m.SetSize(ah_m, 800, 500)
+    ah_m.GetRight = lambda _s: 1000.0
+    ah_m.GetWidth = lambda _s: 800.0
+    blocker = g_m.CreateFrame("Button", "OtherAddonBtn", ah_m)
+    blk_rect = {"l": 910.0, "r": 970.0, "t": 600.0, "b": 580.0}
+    blocker.GetLeft = lambda _s: blk_rect["l"]
+    blocker.GetRight = lambda _s: blk_rect["r"]
+    blocker.GetTop = lambda _s: blk_rect["t"]
+    blocker.GetBottom = lambda _s: blk_rect["b"]
+    ah_m.GetChildren = lambda _s: (blocker,)
+    g_m.AuctionHouseFrame = ah_m
+    badge_m = pm["ns"].UI.AttachAHBadge(pm["ns"].UI)
+    assert badge_m is not None
+    # Hover emits Fresh Prices (6h)
+    badge_m.GetScript(badge_m, "OnEnter")(badge_m)
+    assert any("Fresh Prices (6h):" in row[0] and "2.4k unique" in row[1] for row in tt_m), f"Missing fresh count tooltip: {tt_m}"
+
+    # Track active badge anchor and derived rect for auto-shuffle assertions
+    pt_state = {"p": "TOPRIGHT", "x": -30.0}
+    def b_set_point(_s, point, _rel, _rp, x=0, _y=0):
+        pt_state["p"] = str(point)
+        pt_state["x"] = float(x)
+    badge_m.SetPoint = b_set_point
+    badge_m.GetWidth = lambda _s: 160.0
+    badge_m.GetLeft = lambda _s: (1000.0 + pt_state["x"] - 160.0) if pt_state["p"] == "TOPRIGHT" else (200.0 + pt_state["x"])
+    badge_m.GetRight = lambda _s: (1000.0 + pt_state["x"]) if pt_state["p"] == "TOPRIGHT" else (200.0 + pt_state["x"] + 160.0)
+    badge_m.GetTop = lambda _s: 598.0
+    badge_m.GetBottom = lambda _s: 580.0
+
+    # Sibling covers -30..-90 -> badge shifts left to x = (910 - 1000) - 4 = -94
+    pm["ns"].UI.AttachAHBadge(pm["ns"].UI)
+    assert pt_state["p"] == "TOPRIGHT" and pt_state["x"] == -94.0, f"Expected shift left to -94, got {pt_state}"
+
+    # Wide sibling fills right half -> badge flips to TOPLEFT (66, -2)
+    blk_rect["l"] = 700.0
+    pm["ns"].UI.AttachAHBadge(pm["ns"].UI)
+    assert pt_state["p"] == "TOPLEFT" and pt_state["x"] == 66.0, f"Expected flip to TOPLEFT 66, got {pt_state}"
+
+    print("  OK: All audit v0.8.2 + v0.8.3 pill/burst hardening checks verified!")
 
 
 def main():

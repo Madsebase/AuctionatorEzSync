@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Improvements
+- **Added a 6-hour unique fresh price count to the Auction House badge tooltip** so hovering the badge shows exactly how many unique prices were scanned or synced recently, even when updates come from partial or multi-player transfers.
+- **Improved Auction House badge placement and multi-player full-sync tracking:** The badge now automatically slides out of the way (or moves to the left side of the title bar) if another addon places a button in the top-right corner, and multi-player parallel syncs now update the Full DB Scan timestamp together.
+
 ## v0.8.2
 
 ### New Features

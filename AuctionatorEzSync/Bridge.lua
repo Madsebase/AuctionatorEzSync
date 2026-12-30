@@ -446,6 +446,32 @@ function Bridge:Attach()
     AS:Debug("Hooked Auctionator database.")
 end
 
+function Bridge:CountRecentPrices(windowSec)
+    local win = windowSec or AS.MAX_AGE_SECONDS
+    local t = now()
+    local bucket = math.floor(t / 60)
+    local c = self.recentCountCache
+    if c and c.ver == self.dbVersion and c.bucket == bucket and c.win == win then
+        return c.total, c.synced
+    end
+    local cutoff = t - win
+    local total, synced = 0, 0
+    for _, meta in pairs(self.localMeta) do
+        if meta and type(meta.ts) == "number" and meta.ts >= cutoff then
+            total = total + 1
+            if not meta.own then synced = synced + 1 end
+        end
+    end
+    local baseTs, isOwn = AS:FullScanBaselineAt()
+    if baseTs and baseTs >= cutoff then
+        local dbCount = self:GetDBItemCount()
+        if dbCount > total then total = dbCount end
+        if not isOwn and dbCount > synced then synced = dbCount end
+    end
+    self.recentCountCache = { ver = self.dbVersion, bucket = bucket, win = win, total = total, synced = synced }
+    return total, synced
+end
+
 function Bridge:GetDBItemCount()
     local t = now()
     if self.lastDbCountAt > 0 then
@@ -722,12 +748,12 @@ function Bridge:ApplyPeerRecords(sender, records, opts)
         end
         if batchMinTs and m and batchMinTs > math.max(m.lastLocalScanAt or 0, m.dbBaselineTs or 0) then
             local prevSeq = (peerBurst and peerBurst.seq) or 0
-            if peerBurst and peerBurst.sender == sender then
+            if peerBurst then
                 peerBurst.applied = peerBurst.applied + applied
                 if batchMinTs < peerBurst.minTs then peerBurst.minTs = batchMinTs end
                 peerBurst.seq = prevSeq + 1
             else
-                peerBurst = { sender = sender, applied = applied, minTs = batchMinTs, seq = prevSeq + 1 }
+                peerBurst = { applied = applied, minTs = batchMinTs, seq = prevSeq + 1 }
             end
             local mySeq = peerBurst.seq
             local function finalizeBurst()
