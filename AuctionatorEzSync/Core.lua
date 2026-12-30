@@ -5,7 +5,7 @@ _G.AuctionatorEzSync = AS
 AS.name = ADDON_NAME
 local getMeta = (C_AddOns and C_AddOns.GetAddOnMetadata) or rawget(_G, "GetAddOnMetadata")
 local metaVer = (type(getMeta) == "function") and select(2, pcall(getMeta, ADDON_NAME, "Version")) or nil
-AS.version = (type(metaVer) == "string" and metaVer ~= "" and not metaVer:find("@", 1, true)) and metaVer or "0.8.2"
+AS.version = (type(metaVer) == "string" and metaVer ~= "" and not metaVer:find("@", 1, true)) and metaVer or "0.8.3"
 AS.MAX_AGE_SECONDS = 6 * 3600
 AS.FRAME_BUDGET_MS = 3.0
 local profFn = rawget(_G, "debugprofilestop")

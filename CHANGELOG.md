@@ -1,10 +1,23 @@
 # Changelog
 
-## Unreleased
+## v0.8.3
+
+### New Features
+- **Added a Fresh Prices (2h) counter to the Auction House badge tooltip:** Hovering the EzSync badge now shows how many unique prices in your database were scanned or synced within the last 2 hours (and how many came from other players), so you can tell at a glance how fresh your prices actually are.
+- **Added live Full Scan size and freshness sharing:** When someone finishes a Full Scan – even if only a handful of prices changed – the real scan size and scan time are shared alongside the prices over both Battle.net and the hidden channel, keeping your Auction House badge, **Fresh Prices (2h)** counter, and **Price Stats** scan card accurate and in sync.
 
 ### Improvements
-- **Added real Full Scan size and freshness sharing across Battle.net and the hidden channel:** Full scans (including small changed-only updates) now share the real unique item count and scan time so your Auction House badge, **Fresh Prices (2h)** hover count, and **Price Stats** scan card stay accurate and agree with each other – without inflating counts with older 21-day database history.
-- **Improved Auction House badge placement and midnight tooltip ages:** The badge automatically slides left (or moves beside the portrait) around other title-bar buttons while ignoring full-window overlays, and items scanned shortly before midnight now show exact minutes/hours instead of *1 days*.
+- **Improved Auction House badge placement around other addons:** The badge now automatically slides left around other addons' title-bar buttons (or moves beside the Auction House portrait if the right side is crowded), so it stays visible alongside other Auction House addons.
+- **Improved synced Full Scan tracking across multiple players:** Receiving a Full Scan split across several online allies on the hidden channel now combines all their pieces together to update your Full DB Scan timestamp, instead of resetting when a different player sends the next chunk.
+- **Improved the Price Stats scan card:** Renamed **Latest Local Scan** to **Latest Full Scan** and updated it to display your newest synced Full Scan (with item count and timestamp) whenever a friend's scan is fresher than your own.
+- **Improved exact Auction Age tooltips across midnight:** Items scanned shortly before midnight (for example, at 23:45 and viewed at 00:30) now keep showing exact minutes and hours (such as *45m ago*) instead of jumping straight to *1 days*, while still falling back to days once a scan passes 24 hours.
+
+### Bug Fixes
+- **Fixed a bug where** running a Full Scan in-game could be counted twice on the **Full Scans** card when Auctionator finished before EzSync's background scan pass completed.
+- **Fixed a bug where** receiving a synced Full Scan on a large Auctionator database (20k+ historical items) could fail to update your Auction House freshness badge.
+
+### Update Notes
+- Run `/reload` (or restart World of Warcraft) after updating so the new **Fresh Prices (2h)** counter, automatic Auction House badge positioning, and improved Full Scan sharing take effect.
 
 ## v0.8.2
 
