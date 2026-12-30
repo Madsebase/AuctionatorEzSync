@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.8.2
 
 ### New Features
 - **Added an EzSync freshness badge inside the Auction House window** showing how old your full database scan is (color-coded green under 2 hours, yellow for 2–6 hours, red over 6 hours) so you know right away whether you need to run a Full Scan – hover it to see full scan age, latest sync time, status, and online allies, or click it to open Auctionator EzSync.
@@ -15,7 +15,9 @@
 - **Fixed a bug where** fresh single-item prices packed alongside an older Full Scan could inherit the older timestamp, and where slow Incremental Full Scans (over 2 minutes) or alt characters on other realms could show incorrect scan times.
 - **Fixed a bug where** repeat sync checks every 5 minutes could re-send unchanged prices, hidden-channel requests from strangers could also send duplicate bursts to your Battle.net friends, and throttled channel packets could be dropped without retrying.
 - **Fixed a bug where** opening a Neutral Auction House could miss the pause check, loading before Auctionator could skip hooking your database, combat could waste channel-reordering attempts, and manual clipboard imports could be blocked or muted by outlier protection.
-- **Fixed a bug where** the Auction House freshness badge could render hidden behind the Auction House title bar border even though hovering over it worked.
+
+### Update Notes
+- Run `/reload` (or restart World of Warcraft) after updating so the Auction House freshness badge, exact tooltip ages, and cleaner background syncing take effect.
 
 ## v0.8.1
 
