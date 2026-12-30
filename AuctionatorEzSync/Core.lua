@@ -3,7 +3,9 @@ local ADDON_NAME, AS = ...
 _G.AuctionatorEzSync = AS
 
 AS.name = ADDON_NAME
-AS.version = "0.8.1"
+local getMeta = (C_AddOns and C_AddOns.GetAddOnMetadata) or rawget(_G, "GetAddOnMetadata")
+local metaVer = (type(getMeta) == "function") and select(2, pcall(getMeta, ADDON_NAME, "Version")) or nil
+AS.version = (type(metaVer) == "string" and metaVer ~= "" and not metaVer:find("@", 1, true)) and metaVer or "0.8.1"
 AS.MAX_AGE_SECONDS = 6 * 3600
 AS.FRAME_BUDGET_MS = 3.0
 local profFn = rawget(_G, "debugprofilestop")
@@ -242,16 +244,31 @@ function AS.GetAuctionatorLastFullScan()
 end
 
 function AS:ReconcileFullScanBaseline()
-    local aucScan = AS.GetAuctionatorLastFullScan()
     local m = self:Metrics()
-    if not m or not aucScan then return end
-    if (m.lastLocalScanAt or 0) > aucScan + 120 then
-        m.lastLocalScanAt = aucScan
-        if m.dbBaselineOwn == true and (m.dbBaselineTs or 0) > aucScan + 120 then
-            m.dbBaselineTs = aucScan
+    if not m then return end
+    m.lastBulkPeerTs = nil
+    local Auc = AS.GetAuctionator()
+    local ss = Auc and Auc.SavedState
+    if type(ss) ~= "table" then return end
+    local aucScan = AS.GetAuctionatorLastFullScan()
+    if aucScan then
+        if (m.lastLocalScanAt or 0) > aucScan + 900 then
+            m.lastLocalScanAt = aucScan
+            if m.dbBaselineOwn == true and (m.dbBaselineTs or 0) > aucScan + 900 then
+                m.dbBaselineTs = aucScan
+            end
+            local ls = m.lastScan
+            if type(ls) == "table" and (ls.ts or 0) > aucScan + 900 then
+                m.lastScan = nil
+            end
         end
-        local ls = m.lastScan
-        if type(ls) == "table" and (ls.ts or 0) > aucScan + 120 then
+    else
+        if (m.lastLocalScanAt or 0) > 0 then
+            m.lastLocalScanAt = 0
+            if m.dbBaselineOwn == true then
+                m.dbBaselineTs = 0
+                m.dbBaselineOwn = false
+            end
             m.lastScan = nil
         end
     end
@@ -263,13 +280,8 @@ function AS:FullScanBaselineAt()
     if not m then return nil, false end
     local localTs = m.lastLocalScanAt or 0
     local baseTs = m.dbBaselineTs or 0
-    local peerBulkTs = m.lastBulkPeerTs or 0
-    local best = math.max(localTs, baseTs, peerBulkTs)
+    local best = math.max(localTs, baseTs)
     if best <= 0 then
-        local aucScan = AS.GetAuctionatorLastFullScan()
-        if aucScan and (not self.Bridge or self.Bridge:GetDBItemCount() > 0) then
-            return aucScan, true
-        end
         return nil, false
     end
     local isOwn = (localTs >= best and localTs > 0) or (m.dbBaselineOwn == true and baseTs >= best and baseTs > 0)
@@ -573,7 +585,7 @@ function AS:IsNeutralAH()
     return self.isForever and self.atNeutralAH == true
 end
 
-AS:On("AUCTION_HOUSE_SHOW", function()
+local function onAHOpen()
     AS.atAuctionHouse = true
     AS.ahClosedAt = 0
     local was = AS.atNeutralAH
@@ -584,9 +596,9 @@ AS:On("AUCTION_HOUSE_SHOW", function()
     if was ~= AS.atNeutralAH then
         AS:Fire("HOUSE_CHANGED", AS.atNeutralAH)
     end
-end)
+end
 
-AS:On("AUCTION_HOUSE_CLOSED", function()
+local function onAHClose()
     AS.atAuctionHouse = false
     AS.ahClosedAt = time()
     if AS.atNeutralAH then
@@ -594,21 +606,22 @@ AS:On("AUCTION_HOUSE_CLOSED", function()
         AS:LogFeed("Resumed after leaving Neutral Auction House.", "info")
         AS:Fire("HOUSE_CHANGED", false)
     end
-end)
+end
+
+AS:On("AUCTION_HOUSE_SHOW", onAHOpen)
+AS:On("AUCTION_HOUSE_CLOSED", onAHClose)
 
 AS:On("PLAYER_INTERACTION_MANAGER_FRAME_SHOW", function(iType)
     local pit = Enum and rawget(Enum, "PlayerInteractionType")
     if pit and iType == pit.Auctioneer then
-        AS.atAuctionHouse = true
-        AS.ahClosedAt = 0
+        onAHOpen()
     end
 end)
 
 AS:On("PLAYER_INTERACTION_MANAGER_FRAME_HIDE", function(iType)
     local pit = Enum and rawget(Enum, "PlayerInteractionType")
     if pit and iType == pit.Auctioneer then
-        AS.atAuctionHouse = false
-        AS.ahClosedAt = time()
+        onAHClose()
     end
 end)
 

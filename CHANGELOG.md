@@ -10,7 +10,11 @@
 - **Changed random-enchant labels on Price Stats to show real names:** Items in **Latest Received Prices** now show readable WoW: Forever suffix names (such as *of the Whale* or *of Frozen Wrath*) instead of raw `[gr:XX]` tags, making it clear why different rolls of the same base item vary widely in price – with zero slowdown to syncing.
 
 ### Bug Fixes
-- **Fixed a bug where** background price-import addons running at login and partial Shopping searches could overwrite your Full DB Scan timestamp or trigger false price broadcasts – your Auction House freshness badge and scan stats now always reflect your real Full Scan.
+- **Fixed a bug where** background price-import addons running at login (or via slash commands at the Auction House) and partial Shopping searches could overwrite your Full DB Scan timestamp or trigger false price broadcasts – your Auction House freshness badge and scan stats now always reflect your real Full Scan.
+- **Fixed a bug where** older database prices without a verified scan time could still be shared as 30 minutes old, and where partial incoming updates could make the whole Auction House database look freshly scanned.
+- **Fixed a bug where** fresh single-item prices packed alongside an older Full Scan could inherit the older timestamp, and where slow Incremental Full Scans (over 2 minutes) or alt characters on other realms could show incorrect scan times.
+- **Fixed a bug where** repeat sync checks every 5 minutes could re-send unchanged prices, hidden-channel requests from strangers could also send duplicate bursts to your Battle.net friends, and throttled channel packets could be dropped without retrying.
+- **Fixed a bug where** opening a Neutral Auction House could miss the pause check, loading before Auctionator could skip hooking your database, combat could waste channel-reordering attempts, and manual clipboard imports could be blocked or muted by outlier protection.
 - **Fixed a bug where** the Auction House freshness badge could render hidden behind the Auction House title bar border even though hovering over it worked.
 
 ## v0.8.1

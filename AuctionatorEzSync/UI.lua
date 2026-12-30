@@ -320,7 +320,7 @@ function UI:EnsureImportModal()
             status:SetText("Error: " .. tostring(err))
             return
         end
-        local applied = AS.Bridge:ApplyPeerRecords("Import", recs)
+        local applied = AS.Bridge:ApplyPeerRecords("Import", recs, { trusted = true })
         status:SetTextColor(0.45, 0.92, 0.56, 1)
         status:SetText(string.format("Imported %d / %d items.", applied, #recs))
         AS:LogFeed(string.format("Imported %d items from snapshot.", applied), "rx")

@@ -24,7 +24,7 @@ local Transport = {
     DIGEST_SLICES = 32,
     AUTO_SYNC_EVERY = 300,
     AUTO_SYNC_COOLDOWN = 60,
-    S1_REPEAT_TTL = 180,
+    S1_REPEAT_TTL = 1800,
     BNET_DISCOVERY_EVERY = 900,
     PROBE_BYTES = string.char(0x80, 0xFF, 0x01, 0x7F, 0xFD),
     activeEncoding = "ascii",
@@ -56,6 +56,7 @@ local bnetTokens = Transport.BNET_BURST
 local bnetTokenAt = nil
 local bnetHoldUntil = 0
 local bnetFailStreak = {}  -- gid -> consecutive send failures
+local chanFailStreak = 0
 local batchTotal = 0
 local batchSent = 0
 local byteTokens = Transport.CHANNEL_BURST_BYTES
@@ -365,6 +366,11 @@ end
 local function ensureChannelBelowZoneChannels()
     if not Transport.channelName or autoSwapCount >= 2 then return end
     if not (C_ChatInfo and C_ChatInfo.SwapChatChannelsByChannelIndex) then return end
+    if InCombatLockdown and InCombatLockdown() then return end
+    if C_ChatInfo.InChatMessagingLockdown then
+        local ok, locked = pcall(C_ChatInfo.InChatMessagingLockdown)
+        if ok and locked then return end
+    end
     local mySlot = resolveChannelID(Transport.channelName)
     local maxZone = findMaxZoneSlot()
     if mySlot and maxZone > 0 and mySlot < maxZone then
@@ -677,14 +683,24 @@ function Transport:FlushOne()
     local dist, target = targetDist()
     if not dist then return false end
 
-    table.remove(queue, 1)
-    byteTokens = math.max(0, byteTokens - cost)
     local sent = rawSend(item.text, dist, target)
-    if sent and item.isPrice then
-        batchSent = batchSent + 1
-        AS:Fire("STATS_UPDATED")
+    if sent then
+        chanFailStreak = 0
+        table.remove(queue, 1)
+        byteTokens = math.max(0, byteTokens - cost)
+        if item.isPrice then
+            batchSent = batchSent + 1
+            AS:Fire("STATS_UPDATED")
+        end
+    else
+        chanFailStreak = chanFailStreak + 1
+        if chanFailStreak >= 3 then
+            table.remove(queue, 1)
+            chanFailStreak = 0
+            if item.isPrice then batchSent = batchSent + 1 end
+        end
     end
-    if #queue == 0 then
+    if #queue == 0 and #bnetQueue == 0 then
         batchTotal, batchSent = 0, 0
     end
     return sent
@@ -721,29 +737,14 @@ local function bnetSendFn()
     return nil
 end
 
-local function clearChannelQueue()
-    local dropped = #queue
+local function clearQueueList(list)
+    local dropped = #list
     if dropped == 0 then return 0 end
     local droppedPrice = 0
     for i = 1, dropped do
-        if queue[i].isPrice then droppedPrice = droppedPrice + 1 end
+        if list[i].isPrice then droppedPrice = droppedPrice + 1 end
+        list[i] = nil
     end
-    queue = {}
-    batchTotal = math.max(0, batchTotal - droppedPrice)
-    if #queue == 0 and #bnetQueue == 0 then
-        batchTotal, batchSent = 0, 0
-    end
-    return dropped
-end
-
-local function clearBNetQueue()
-    local dropped = #bnetQueue
-    if dropped == 0 then return 0 end
-    local droppedPrice = 0
-    for i = 1, dropped do
-        if bnetQueue[i].isPrice then droppedPrice = droppedPrice + 1 end
-    end
-    bnetQueue = {}
     batchTotal = math.max(0, batchTotal - droppedPrice)
     if #queue == 0 and #bnetQueue == 0 then
         batchTotal, batchSent = 0, 0
@@ -1166,6 +1167,7 @@ function Transport:ClearQueue()
     bnetQueue = {}
     bnetHoldUntil = 0
     bnetFailStreak = {}
+    chanFailStreak = 0
     batchTotal, batchSent = 0, 0
     if dropped > 0 then
         AS:LogFeed(string.format("Stopped sending (%d messages cleared).", dropped), "warn")
@@ -1219,7 +1221,7 @@ function Transport:BroadcastScan(records, isFull, replyTo, opts)
 
     -- 2) Priority 1: Battle.net (4KB messages)
     local bnetPktsCount = 0
-    local bnetIDs = (mMode ~= "guild") and self:ConfirmedBNetPeerIDs() or {}
+    local bnetIDs = (mMode ~= "guild" and not opts.channelOnly) and self:ConfirmedBNetPeerIDs() or {}
     if #bnetIDs > 0 then
         local ids8, idsA = {}, {}
         for _, gid in ipairs(bnetIDs) do
@@ -1249,7 +1251,7 @@ function Transport:BroadcastScan(records, isFull, replyTo, opts)
     end
 
     -- Smart cascade: skip redundant Realm/Guild send if every online peer is already on Battle.net.
-    local needChannel = (mMode == "guild")
+    local needChannel = (mMode == "guild") or (opts.channelOnly == true and mMode == "auto")
     if mMode == "auto" then
         local online = self:GetOnlinePeers()
         if #bnetIDs == 0 or #online == 0 then
@@ -1614,6 +1616,7 @@ local function onAddonMessage(prefix, text, dist, sender)
         local sinceStr, digest = body:match("^([^,]+),(.*)$")
         local senderKey = normName(sender)
         local function handleS1()
+            if pausedReason() or answeredRids[rid] then return end
             local diff, mine = nil, nil
             if sinceStr then
                 diff, mine = computeSyncDiff(sinceStr, digest, senderKey)
@@ -1621,6 +1624,7 @@ local function onAddonMessage(prefix, text, dist, sender)
             if diff and not pausedReason() then
                 local pInfo = Transport.peers[sender]
                 if pInfo and pInfo.bnetID then
+                    if hasBNetPriceQueued(pInfo.bnetID) then return end
                     answeredRids[rid] = clock()
                     pendingReplies[rid] = nil
                     local pkts = Transport:BroadcastScan(diff, false, rid, { bnetOnly = pInfo.bnetID })
@@ -1661,6 +1665,7 @@ local function onAddonMessage(prefix, text, dist, sender)
                     end
                 end
 
+                local sendDiff, sendRid, wait = diff, rid, 0.5 + math.random() * 3.0
                 if numResp > 1 then
                     local myDiff = {}
                     for i = 1, #diff do
@@ -1669,35 +1674,21 @@ local function onAddonMessage(prefix, text, dist, sender)
                             myDiff[#myDiff + 1] = r
                         end
                     end
-                    if #myDiff > 0 then
-                        local myRid = rid .. "r" .. myRank
-                        pendingReplies[myRid] = true
-                        local wait = 0.25 + myRank * 0.25
-                        local function send()
-                            if not pendingReplies[myRid] or answeredRids[myRid] then return end
-                            pendingReplies[myRid] = nil
-                            local function markAnswered(sentPkts)
-                                if sentPkts and sentPkts > 0 and senderKey then
-                                    s1Answered[senderKey] = { reqDigest = digest, myDigest = mine, at = now() }
-                                end
-                            end
-                            local pkts = Transport:BroadcastScan(myDiff, false, myRid, { onDone = markAnswered })
-                            markAnswered(pkts)
-                        end
-                        if C_Timer and C_Timer.After then C_Timer.After(wait, send) else send() end
-                    end
-                else
-                    pendingReplies[rid] = true
-                    local wait = 0.5 + math.random() * 3.0
+                    sendDiff = myDiff
+                    sendRid = rid .. "r" .. myRank
+                    wait = 0.25 + myRank * 0.25
+                end
+                if #sendDiff > 0 then
+                    pendingReplies[sendRid] = true
                     local function send()
-                        if not pendingReplies[rid] or answeredRids[rid] then return end
-                        pendingReplies[rid] = nil
+                        if not pendingReplies[sendRid] or answeredRids[sendRid] then return end
+                        pendingReplies[sendRid] = nil
                         local function markAnswered(sentPkts)
                             if sentPkts and sentPkts > 0 and senderKey then
                                 s1Answered[senderKey] = { reqDigest = digest, myDigest = mine, at = now() }
                             end
                         end
-                        local pkts = Transport:BroadcastScan(diff, false, rid, { onDone = markAnswered })
+                        local pkts = Transport:BroadcastScan(sendDiff, false, sendRid, { channelOnly = true, onDone = markAnswered })
                         markAnswered(pkts)
                     end
                     if C_Timer and C_Timer.After then C_Timer.After(wait, send) else send() end
@@ -1881,11 +1872,11 @@ AS:RegisterCallback("SETTINGS_CHANGED", function()
         Transport:SendPresence(true)
     elseif curMode == "bnet" then
         Transport:LeaveChannel()
-        clearChannelQueue()
+        clearQueueList(queue)
         Transport:ScanBNetFriends(true, true)
     elseif curMode == "guild" then
         Transport:LeaveChannel()
-        clearBNetQueue()
+        clearQueueList(bnetQueue)
         Transport:SendPresence(true)
     elseif curMode == "off" then
         Transport:LeaveChannel()
