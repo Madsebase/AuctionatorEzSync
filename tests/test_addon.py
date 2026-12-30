@@ -2476,8 +2476,8 @@ def test_16_audit_v082_sync_hardening():
     mb_ts, mb_own = pm["ns"].FullScanBaselineAt(pm["ns"])
     assert mb_ts == mb_min * 60 and mb_own is False, f"Multi-peer burst failed: ts={mb_ts} own={mb_own}"
 
-    # v0.8.3: CountRecentPrices(6h) + AH pill tooltip line + auto-shuffle around overlapping sibling
-    tot_rec, syn_rec = pm["ns"].Bridge.CountRecentPrices(pm["ns"].Bridge, 6 * 3600)
+    # v0.8.3: CountRecentPrices(2h) + AH pill tooltip line + auto-shuffle around overlapping sibling
+    tot_rec, syn_rec = pm["ns"].Bridge.CountRecentPrices(pm["ns"].Bridge, 2 * 3600)
     assert tot_rec == 2400 and syn_rec == 2400, f"CountRecentPrices mismatch: total={tot_rec} synced={syn_rec}"
 
     g_m = pm["lua"].globals()
@@ -2498,9 +2498,9 @@ def test_16_audit_v082_sync_hardening():
     g_m.AuctionHouseFrame = ah_m
     badge_m = pm["ns"].UI.AttachAHBadge(pm["ns"].UI)
     assert badge_m is not None
-    # Hover emits Fresh Prices (6h)
+    # Hover emits Fresh Prices (2h)
     badge_m.GetScript(badge_m, "OnEnter")(badge_m)
-    assert any("Fresh Prices (6h):" in row[0] and "2.4k unique" in row[1] for row in tt_m), f"Missing fresh count tooltip: {tt_m}"
+    assert any("Fresh Prices (2h):" in row[0] and "2.4k unique" in row[1] for row in tt_m), f"Missing fresh count tooltip: {tt_m}"
 
     # Track active badge anchor and derived rect for auto-shuffle assertions
     pt_state = {"p": "TOPRIGHT", "x": -30.0}

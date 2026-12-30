@@ -1292,9 +1292,9 @@ function UI:AttachAHBadge()
             GameTooltip:AddDoubleLine("Latest Sync:", "Never", 0.82, 0.76, 0.62, 0.76, 0.70, 0.56)
         end
         if AS.Bridge and AS.Bridge.CountRecentPrices then
-            local recentTotal, recentSynced = AS.Bridge:CountRecentPrices(AS.MAX_AGE_SECONDS)
+            local recentTotal, recentSynced = AS.Bridge:CountRecentPrices(7200)
             local suffix = recentSynced > 0 and (" (" .. AS.FmtCount(recentSynced) .. " synced)") or ""
-            GameTooltip:AddDoubleLine("Fresh Prices (6h):", AS.FmtCount(recentTotal) .. " unique" .. suffix, 0.82, 0.76, 0.62, 0.52, 0.92, 0.70)
+            GameTooltip:AddDoubleLine("Fresh Prices (2h):", AS.FmtCount(recentTotal) .. " unique" .. suffix, 0.82, 0.76, 0.62, 0.52, 0.92, 0.70)
         end
         if AS.Transport then
             local statusText = AS.Transport:StatusLabel()
