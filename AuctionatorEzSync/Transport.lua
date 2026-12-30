@@ -1205,17 +1205,12 @@ function Transport:BroadcastScan(records, isFull, replyTo, opts)
         if not (isFull or replyTo) then return nil end
         local baseTs, _, baseItems = AS:FullScanBaselineAt()
         local tNow = now()
-        if isFull then
-            local scanMin = (baseTs and baseTs <= tNow and (tNow - baseTs) <= AS.MAX_AGE_SECONDS)
-                and math.floor(baseTs / 60) or math.floor(tNow / 60)
-            local count = math.max(baseItems or 0, #records)
-            if count < 25 then return nil end
-            return "F1," .. tag .. "," .. rid .. "," .. Codec.B36(scanMin) .. "," .. Codec.B36(count)
+        if not (baseTs and baseTs <= tNow and (tNow - baseTs) <= AS.MAX_AGE_SECONDS) then
+            return nil
         end
-        if baseTs and baseTs <= tNow and (tNow - baseTs) <= AS.MAX_AGE_SECONDS and (baseItems or 0) >= 25 then
-            return "F1," .. tag .. "," .. rid .. "," .. Codec.B36(math.floor(baseTs / 60)) .. "," .. Codec.B36(baseItems)
-        end
-        return nil
+        local count = (baseItems and baseItems > 0) and baseItems or (isFull and #records or 0)
+        if count < 25 then return nil end
+        return "F1," .. tag .. "," .. rid .. "," .. Codec.B36(math.floor(baseTs / 60)) .. "," .. Codec.B36(count)
     end
     local f1Msg = buildFullMetaMsg()
 

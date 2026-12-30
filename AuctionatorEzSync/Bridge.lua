@@ -98,6 +98,8 @@ local function updateBulkBaseline(scanTs, isOwn, itemCount)
         m.dbBaselineOwn = (isOwn == true)
         if type(itemCount) == "number" and itemCount > 0 then
             m.dbBaselineItems = math.floor(itemCount)
+        elseif scanTs > curBase then
+            m.dbBaselineItems = 0
         end
         local ov = m.scanOverrides
         if type(ov) == "table" then
@@ -416,6 +418,7 @@ function Bridge:AttachEventBusHook()
                 Bridge.fullScanActive = false
             elseif completeEvents[eventName] then
                 Bridge.fullScanActive = false
+                if AS.HasAsyncJob and AS:HasAsyncJob("scan") then return end
                 local m = AS:Metrics()
                 if m and not AS:IsNeutralAH() then
                     local t = now()
@@ -484,10 +487,15 @@ end
 function Bridge:OnPeerFullScanMeta(sender, scanTs, uniqueCount)
     if type(sender) ~= "string" or sender == "" then return end
     if type(scanTs) ~= "number" or scanTs <= 0 then return end
-    if type(uniqueCount) ~= "number" or uniqueCount < 25 then return end
+    if type(uniqueCount) ~= "number" or uniqueCount < 25 or uniqueCount > 250000 then return end
     local t = now()
     if scanTs > (t + 600) or (t - scanTs) > AS.MAX_AGE_SECONDS then return end
     if scanTs > t then scanTs = t end
+    for k, meta in pairs(pendingFullMeta) do
+        if (t - (meta.at or 0)) > 120 then
+            pendingFullMeta[k] = nil
+        end
+    end
     pendingFullMeta[sender] = {
         scanTs = scanTs,
         count = math.floor(uniqueCount),
@@ -765,7 +773,8 @@ function Bridge:ApplyPeerRecords(sender, records, opts)
             pendingFullMeta[sender] = nil
             fMeta = nil
         end
-        if applied >= 25 and batchMinTs and m and (m.dbBaselineTs or 0) == 0 and (m.lastLocalScanAt or 0) == 0 then
+        local prevBase = m and math.max(m.lastLocalScanAt or 0, m.dbBaselineTs or 0) or 0
+        if applied >= 25 and batchMinTs and m and prevBase == 0 and not fMeta then
             updateBulkBaseline(batchMinTs, false, applied)
         else
             for k = 1, keepN do
@@ -776,7 +785,7 @@ function Bridge:ApplyPeerRecords(sender, records, opts)
         end
         local canTrackBurst = (fMeta ~= nil and applied >= 1) or (applied >= 25)
         local effTs = (fMeta and fMeta.scanTs) or batchMinTs
-        if canTrackBurst and effTs and m and effTs > math.max(m.lastLocalScanAt or 0, m.dbBaselineTs or 0) then
+        if canTrackBurst and effTs and m and (effTs > prevBase or (peerBurst ~= nil and effTs == prevBase)) then
             local prevSeq = (peerBurst and peerBurst.seq) or 0
             local ignored = false
             if peerBurst then
@@ -799,6 +808,7 @@ function Bridge:ApplyPeerRecords(sender, records, opts)
                     minTs = effTs,
                     metaTs = fMeta and fMeta.scanTs or nil,
                     metaCount = fMeta and fMeta.count or nil,
+                    fromEmpty = (prevBase == 0),
                     seq = prevSeq + 1,
                 }
             end
@@ -808,23 +818,34 @@ function Bridge:ApplyPeerRecords(sender, records, opts)
                     if not peerBurst or peerBurst.seq ~= mySeq then return end
                     local b = peerBurst
                     peerBurst = nil
-                    local prevBase = math.max(m.lastLocalScanAt or 0, m.dbBaselineTs or 0)
+                    local curBase = math.max(m.lastLocalScanAt or 0, m.dbBaselineTs or 0)
+                    local updated = false
                     if b.metaTs and b.metaCount and b.metaCount >= 25 then
-                        local recentBase = (prevBase > 0 and (now() - prevBase) <= 86400)
+                        local curItems = m.dbBaselineItems or 0
+                        local recentBase = (curBase > 0 and (now() - curBase) <= 86400)
                         local need = math.max(25, math.floor(b.metaCount * 0.5))
-                        if (recentBase and b.applied >= 1) or b.applied >= need then
+                        if b.applied >= need then
                             updateBulkBaseline(b.metaTs, false, b.metaCount)
-                            if AS.Transport and AS.Transport.InvalidateDigest then AS.Transport:InvalidateDigest() end
-                            AS:Fire("STATS_UPDATED")
+                            updated = true
+                        elseif recentBase and b.applied >= 1 and (curItems <= 0 or b.metaCount >= math.floor(curItems * 0.25)) then
+                            local capped = math.min(b.metaCount, math.max(Bridge:GetDBItemCount(), b.applied))
+                            updateBulkBaseline(b.metaTs, false, capped)
+                            updated = true
+                        elseif b.fromEmpty and b.applied >= 25 then
+                            updateBulkBaseline(b.minTs, false, b.applied)
+                            updated = true
                         end
                     else
                         local dbCount = Bridge:GetDBItemCount()
                         local threshold = math.max(2000, math.min(math.floor(dbCount * 0.5), 10000))
-                        if b.applied >= threshold then
+                        if b.applied >= threshold or (b.fromEmpty and b.applied >= 25) then
                             updateBulkBaseline(b.minTs, false, b.applied)
-                            if AS.Transport and AS.Transport.InvalidateDigest then AS.Transport:InvalidateDigest() end
-                            AS:Fire("STATS_UPDATED")
+                            updated = true
                         end
+                    end
+                    if updated then
+                        if AS.Transport and AS.Transport.InvalidateDigest then AS.Transport:InvalidateDigest() end
+                        AS:Fire("STATS_UPDATED")
                     end
                 end
                 if C_Timer and C_Timer.After then

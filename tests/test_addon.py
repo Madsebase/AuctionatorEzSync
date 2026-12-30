@@ -2550,6 +2550,7 @@ def test_16_audit_v082_sync_hardening():
 
     # v0.8.3: F1 delta-only full scan over BNet updates baseline & Price Stats card; spoofed F1 rejected!
     pf = make_peer("F1Sync", now_ts=t_now, bnet_friends=[{"name": "ScannerPal", "gameID": 202}])
+    pf["lua"].execute("Auctionator.Database.GetItemCount = function() return 45000 end")
     pf["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
     pf["fire_event"]("PLAYER_LOGIN")
     mf = pf["ns"].Metrics(pf["ns"])
@@ -2592,6 +2593,127 @@ def test_16_audit_v082_sync_hardening():
     pe["deliver_bnet"](202, "AucEzSync", pe_p4[1].encode("latin-1"))
     pe["run_timers"](9.0)
     assert pe["ns"].FullScanBaselineAt(pe["ns"])[2] != 39800, "Empty DB accepted F1(39800) with only 10 items!"
+
+    # Finding 1: Brand-new install receiving multi-packet F1(1000) finishes at 1000 (not Packet #1's 300)
+    pf_new = make_peer("F1Fresh", now_ts=t_now, bnet_friends=[{"name": "ScannerPal", "gameID": 202}])
+    pf_new["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    pf_new["fire_event"]("PLAYER_LOGIN")
+    pf_new_tag = pf_new["ns"].MarketTag(pf_new["ns"])
+    pf_new_min = (t_now - 180) // 60
+    pf_new_f1 = f"F1,{pf_new_tag},fn1,{pf_new['ns'].Codec.B36(pf_new_min)},{pf_new['ns'].Codec.B36(1000)}".encode("latin-1")
+    fn_r1 = to_lua_records(pf_new["lua"], [{"id": 40000 + i, "price": 1000 + i, "qty": 1, "min": pf_new_min, "keyKind": 0, "keyExtra": None} for i in range(300)])
+    fn_r2 = to_lua_records(pf_new["lua"], [{"id": 40300 + i, "price": 1000 + i, "qty": 1, "min": pf_new_min, "keyKind": 0, "keyExtra": None} for i in range(300)])
+    fn_p1, _ = pf_new["ns"].Codec.PackBitstreamP4(fn_r1, pf_new_tag, "fn1", "8bit", 3980)
+    fn_p2, _ = pf_new["ns"].Codec.PackBitstreamP4(fn_r2, pf_new_tag, "fn2", "8bit", 3980)
+    pf_new["deliver_bnet"](202, "AucEzSync", pf_new_f1)
+    pf_new["deliver_bnet"](202, "AucEzSync", fn_p1[1].encode("latin-1"))
+    pf_new["deliver_bnet"](202, "AucEzSync", fn_p2[1].encode("latin-1"))
+    pf_new["run_timers"](9.0)
+    fn_ts, fn_own, fn_items = pf_new["ns"].FullScanBaselineAt(pf_new["ns"])
+    assert fn_ts == pf_new_min * 60 and fn_own is False and fn_items == 1000, (
+        f"Finding 1 failed: fresh multi-packet F1 got ts={fn_ts} own={fn_own} items={fn_items}"
+    )
+
+    # Finding 2: Async ProcessScan(>200 items) + immediate ScanComplete counts ONCE and keeps real count (400)
+    pa2 = make_peer("AsyncScanRace", now_ts=t_now)
+    ga2 = pa2["lua"].globals()
+    ga2.Auctionator.FullScan = pa2["lua"].table(Events=pa2["lua"].table(
+        ScanStart="replicate_scan_start", ScanComplete="replicate_scan_complete", ScanFailed="replicate_scan_failed",
+    ))
+    pa2_listener = {}
+    ga2._py_eb_reg = lambda l: pa2_listener.__setitem__("l", l)
+    pa2["lua"].execute("Auctionator.EventBus = { Register = function(_, l, _) _py_eb_reg(l) end }")
+    pa2["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    pa2["fire_event"]("PLAYER_LOGIN")
+    pa2["fire_event"]("AUCTION_HOUSE_SHOW")
+    assert pa2["ns"].Bridge.eventBusHooked is True
+    pa2["ns"].USE_ASYNC = True
+    pa2_listener["l"].ReceiveEvent(pa2_listener["l"], "replicate_scan_start")
+    async_scan = pa2["lua"].table()
+    for r in make_records(400, seed=1799, base_min=t_now // 60):
+        async_scan[str(r["id"])] = pa2["lua"].table_from([pa2["lua"].table(price=r["price"], available=1)])
+    ga2.Auctionator.Database.ProcessScan(ga2.Auctionator.Database, async_scan)
+    # Auctionator fires ScanComplete before the async coroutine finishes
+    pa2_listener["l"].ReceiveEvent(pa2_listener["l"], "replicate_scan_complete")
+    while pa2["ns"].StepAsync(pa2["ns"], 10.0) > 0:
+        pass
+    ma2 = pa2["ns"].Metrics(pa2["ns"])
+    a2_ts, a2_own, a2_items = pa2["ns"].FullScanBaselineAt(pa2["ns"])
+    assert ma2.localFullScans == 1 and pa2["ns"].Bridge.sessionScans == 1 and a2_own is True and a2_items == 400, (
+        f"Finding 2 failed: scans={ma2.localFullScans} session={pa2['ns'].Bridge.sessionScans} ts={a2_ts} own={a2_own} items={a2_items}"
+    )
+
+    # Finding 3: Share Now (30 single-item lookups, no full scan) emits zero F1; tiny F1(now, 30) cannot clobber 39.8k
+    p3 = make_peer("NoFakeF1", now_ts=t_now)
+    wire_all = []
+    wire_f1 = []
+    orig_send_ch = p3["lua"].globals().C_ChatInfo.SendAddonMessage
+    def cap_ch(prefix, msg, dist, target):
+        s_msg = msg.decode("latin-1") if isinstance(msg, bytes) else str(msg)
+        wire_all.append(s_msg)
+        if s_msg.startswith("F1,"):
+            wire_f1.append(s_msg)
+        return orig_send_ch(prefix, msg, dist, target)
+    p3["lua"].globals().C_ChatInfo.SendAddonMessage = cap_ch
+    p3["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    p3["fire_event"]("PLAYER_LOGIN")
+    p3["run_timers"](5.0)
+    for i in range(30):
+        p3["ns"].Bridge.localMeta[str(50000 + i)] = p3["lua"].table(ts=t_now - 3600, own=True, price=100 + i, qty=1)
+    p3["ns"].Transport.PushLocalSnapshot(p3["ns"].Transport)
+    p3["ns"].Transport.FlushAll(p3["ns"].Transport)
+    assert len(wire_all) > 0 and len(wire_f1) == 0, f"Finding 3a failed: all={len(wire_all)} f1={wire_f1}"
+    # Tiny F1(now, 30) + 5 items on top of 39.8k baseline must NOT clobber it
+    tiny_min = t_now // 60
+    pf["deliver_bnet"](202, "AucEzSync", f"F1,{f1_tag},ft1,{pf['ns'].Codec.B36(tiny_min)},{pf['ns'].Codec.B36(30)}".encode("latin-1"))
+    tiny_5 = to_lua_records(pf["lua"], [{"id": 51000 + i, "price": 500 + i, "qty": 1, "min": tiny_min, "keyKind": 0, "keyExtra": None} for i in range(5)])
+    p4_tiny, _ = pf["ns"].Codec.PackBitstreamP4(tiny_5, f1_tag, "ft1", "8bit", 3980)
+    pf["deliver_bnet"](202, "AucEzSync", p4_tiny[1].encode("latin-1"))
+    pf["run_timers"](9.0)
+    assert pf["ns"].FullScanBaselineAt(pf["ns"])[2] == 39800, "Finding 3b failed: tiny F1(30) clobbered 39.8k baseline!"
+
+    # Finding 4: Spoofed F1(999999) ignored; F1(200000) + 1 item on 45k DB capped at 45000
+    sp_min = (t_now - 60) // 60
+    pf["deliver_bnet"](202, "AucEzSync", f"F1,{f1_tag},fs1,{pf['ns'].Codec.B36(sp_min)},{pf['ns'].Codec.B36(999999)}".encode("latin-1"))
+    sp_rec1 = to_lua_records(pf["lua"], [{"id": 39998, "price": 900, "qty": 1, "min": sp_min, "keyKind": 0, "keyExtra": None}])
+    p4_sp1, _ = pf["ns"].Codec.PackBitstreamP4(sp_rec1, f1_tag, "fs1", "8bit", 3980)
+    pf["deliver_bnet"](202, "AucEzSync", p4_sp1[1].encode("latin-1"))
+    pf["run_timers"](9.0)
+    assert pf["ns"].FullScanBaselineAt(pf["ns"])[2] == 39800, "Finding 4a failed: F1(999999) was not ignored!"
+    pf["deliver_bnet"](202, "AucEzSync", f"F1,{f1_tag},fs2,{pf['ns'].Codec.B36(sp_min)},{pf['ns'].Codec.B36(200000)}".encode("latin-1"))
+    sp_rec2 = to_lua_records(pf["lua"], [{"id": 39999, "price": 950, "qty": 1, "min": sp_min, "keyKind": 0, "keyExtra": None}])
+    p4_sp2, _ = pf["ns"].Codec.PackBitstreamP4(sp_rec2, f1_tag, "fs2", "8bit", 3980)
+    pf["deliver_bnet"](202, "AucEzSync", p4_sp2[1].encode("latin-1"))
+    pf["run_timers"](9.0)
+    sp_ts, sp_own, sp_items = pf["ns"].FullScanBaselineAt(pf["ns"])
+    assert sp_ts == sp_min * 60 and sp_own is False and sp_items == 45000, (
+        f"Finding 4b failed: expected capped 45000, got ts={sp_ts} own={sp_own} items={sp_items}"
+    )
+
+    # Finding 5: ReconcileFullScanBaseline keeps synced count when clearing stale lastScan; FullScanBaselineAt doesn't leak old lastScan.items
+    pr5 = make_peer("ReconcileSync", now_ts=t_now)
+    pr5["lua"].globals().Auctionator.SavedState = pr5["lua"].table(TimeOfLastReplicateScan=t_now - 3600)
+    pr5["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    pr5["fire_event"]("PLAYER_LOGIN")
+    mr5 = pr5["ns"].Metrics(pr5["ns"])
+    mr5.lastLocalScanAt = t_now - 100
+    mr5.dbBaselineTs = t_now - 60
+    mr5.dbBaselineOwn = False
+    mr5.dbBaselineItems = 39800
+    mr5.lastScan = pr5["lua"].table(ts=t_now - 100, items=12000, packets=10, enc="8bit")
+    pr5["ns"].ReconcileFullScanBaseline(pr5["ns"])
+    assert mr5.lastScan is None and mr5.dbBaselineItems == 39800, (
+        f"Finding 5a failed: wiped synced dbBaselineItems! items={mr5.dbBaselineItems}"
+    )
+    mr5.lastLocalScanAt = 0
+    mr5.dbBaselineTs = t_now - 60
+    mr5.dbBaselineOwn = False
+    mr5.dbBaselineItems = 0
+    mr5.lastScan = pr5["lua"].table(ts=t_now - 3600, items=12000, packets=10, enc="8bit")
+    r5_ts, r5_own, r5_items = pr5["ns"].FullScanBaselineAt(pr5["ns"])
+    assert r5_ts == t_now - 60 and r5_own is False and r5_items == 0, (
+        f"Finding 5b failed: leaked old local lastScan.items onto synced scan! items={r5_items}"
+    )
 
     # v0.8.3: Midnight tooltip override (auctionAge == 1 and 45m ago -> "45m ago"; 30h ago -> "1 days")
     pt = make_peer("MidnightTip", now_ts=t_now)

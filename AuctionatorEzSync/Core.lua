@@ -262,11 +262,11 @@ function AS:ReconcileFullScanBaseline()
             m.lastLocalScanAt = aucScan
             if m.dbBaselineOwn == true and (m.dbBaselineTs or 0) > aucScan + 900 then
                 m.dbBaselineTs = aucScan
+                m.dbBaselineItems = 0
             end
             local ls = m.lastScan
             if type(ls) == "table" and (ls.ts or 0) > aucScan + 900 then
                 m.lastScan = nil
-                m.dbBaselineItems = 0
             end
         end
     else
@@ -295,7 +295,7 @@ function AS:FullScanBaselineAt()
     local isOwn = (localTs >= best and localTs > 0) or (m.dbBaselineOwn == true and baseTs >= best and baseTs > 0)
     local items = m.dbBaselineItems or 0
     local ls = m.lastScan
-    if items <= 0 and type(ls) == "table" then
+    if items <= 0 and isOwn and type(ls) == "table" then
         items = ls.items or 0
     end
     return best, isOwn, items
