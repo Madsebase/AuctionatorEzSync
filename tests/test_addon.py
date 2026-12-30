@@ -300,10 +300,37 @@ def make_peer(
         SendAddonMessage=py_send_addon_message,
         InChatMessagingLockdown=lambda: state["chat_lockdown"],
     )
-    g.C_Timer = lua.table(
-        After=py_timer_after,
-        NewTicker=lambda _iv, _fn: lua.table(Cancel=lambda _s: None),
-    )
+    lua.execute("""
+        _py_lua_timers = {}
+        C_Timer = {
+            After = function(delay, fn)
+                _py_lua_timers[#_py_lua_timers + 1] = { at = GetTime() + (tonumber(delay) or 0), fn = fn }
+            end,
+            NewTicker = function(_interval, _fn)
+                return { Cancel = function() end }
+            end,
+        }
+        function _py_run_timers()
+            local nowClk = GetTime()
+            local guard = 0
+            while guard < 200 do
+                local ran = false
+                local i = 1
+                while i <= #_py_lua_timers do
+                    local t = _py_lua_timers[i]
+                    if t.at <= nowClk then
+                        table.remove(_py_lua_timers, i)
+                        t.fn()
+                        ran = true
+                    else
+                        i = i + 1
+                    end
+                end
+                if not ran then break end
+                guard = guard + 1
+            end
+        end
+    """)
 
     # Exact Auctionator DatabaseMixin mock matching installed Forever Auctionator
     auc_db_table = lua.table()
@@ -378,13 +405,17 @@ def make_peer(
     def run_timers(advance_sec=10.0):
         state["clock"] += float(advance_sec)
         ran = True
-        while ran:
+        guard = 0
+        while ran and guard < 200:
+            guard += 1
             ran = False
             due = [t for t in state["timers"] if t[0] <= state["clock"]]
             if due:
                 state["timers"] = [t for t in state["timers"] if t[0] > state["clock"]]
                 for _, fn in due:
                     fn()
+                ran = True
+            if g._py_run_timers():
                 ran = True
 
     def deliver_bnet(sender_gid, prefix, raw_bytes):
@@ -2446,8 +2477,4 @@ def main():
 
 
 if __name__ == "__main__":
-    import os
-    import sys
     main()
-    sys.stdout.flush()
-    os._exit(0)  # shortcut: avoids lupa.lua51 + CPython 3.13 GC shutdown access violation on Windows
