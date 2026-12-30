@@ -9,6 +9,10 @@
 ### Improvements
 - **Changed random-enchant labels on Price Stats to show real names:** Items in **Latest Received Prices** now show readable WoW: Forever suffix names (such as *of the Whale* or *of Frozen Wrath*) instead of raw `[gr:XX]` tags, making it clear why different rolls of the same base item vary widely in price – with zero slowdown to syncing.
 
+### Bug Fixes
+- **Fixed a bug where** background price-import addons running at login and partial Shopping searches could overwrite your Full DB Scan timestamp or trigger false price broadcasts – your Auction House freshness badge and scan stats now always reflect your real Full Scan.
+- **Fixed a bug where** the Auction House freshness badge could render hidden behind the Auction House title bar border even though hovering over it worked.
+
 ## v0.8.1
 
 ### Bug Fixes

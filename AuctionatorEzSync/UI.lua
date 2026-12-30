@@ -1169,8 +1169,25 @@ function UI:UpdateAHBadge()
     end
 end
 
+local function raiseBadgeLevel(btn, ahFrame)
+    if not (btn and btn.SetFrameLevel and ahFrame) then return end
+    local topLvl = ((ahFrame.GetFrameLevel and ahFrame:GetFrameLevel()) or 1) + 550
+    for _, key in ipairs({ "NineSlice", "CloseButton", "TitleContainer" }) do
+        local child = ahFrame[key]
+        if child and child.GetFrameLevel then
+            local ok, lvl = pcall(child.GetFrameLevel, child)
+            if ok and type(lvl) == "number" then
+                topLvl = math.max(topLvl, lvl + 20)
+            end
+        end
+    end
+    btn:SetFrameLevel(topLvl)
+end
+
 function UI:AttachAHBadge()
     if self.ahBadge then
+        raiseBadgeLevel(self.ahBadge, rawget(_G, "AuctionHouseFrame"))
+        self.ahBadge:Show()
         self:UpdateAHBadge()
         return self.ahBadge
     end
@@ -1178,12 +1195,19 @@ function UI:AttachAHBadge()
     if not ahFrame then return nil end
 
     local btn = CreateFrame("Button", "AuctionatorEzSyncAHBadge", ahFrame, BACKDROP_TEMPLATE)
-    btn:SetSize(156, 19)
-    btn:SetPoint("TOPRIGHT", ahFrame, "TOPRIGHT", -28, -3)
-    if ahFrame.GetFrameLevel and btn.SetFrameLevel then
-        btn:SetFrameLevel((ahFrame:GetFrameLevel() or 1) + 10)
+    btn:SetSize(160, 18)
+    btn:SetPoint("TOPRIGHT", ahFrame, "TOPRIGHT", -30, -2)
+    raiseBadgeLevel(btn, ahFrame)
+    if btn.SetBackdrop then
+        btn:SetBackdrop({
+            bgFile = "Interface\\Buttons\\WHITE8X8",
+            edgeFile = "Interface\\Buttons\\WHITE8X8",
+            edgeSize = 1,
+            insets = { left = 1, right = 1, top = 1, bottom = 1 },
+        })
+        btn:SetBackdropColor(0.08, 0.06, 0.04, 0.90)
+        btn:SetBackdropBorderColor(0.68, 0.54, 0.26, 0.95)
     end
-    leatherBox(btn, 0.92, 0.72, 0.58, 0.30)
 
     local dot = btn:CreateTexture(nil, "OVERLAY")
     dot:SetSize(7, 7)
@@ -1202,6 +1226,9 @@ function UI:AttachAHBadge()
         UI:Toggle()
     end)
     btn:SetScript("OnEnter", function(selfBtn)
+        if selfBtn.SetBackdropBorderColor then
+            selfBtn:SetBackdropBorderColor(1.0, 0.84, 0.36, 1.0)
+        end
         if not (GameTooltip and GameTooltip.SetOwner) then return end
         GameTooltip:SetOwner(selfBtn, "ANCHOR_BOTTOMLEFT")
         GameTooltip:AddLine("Auctionator EzSync  v" .. AS.version, 1.0, 0.82, 0.0)
@@ -1229,7 +1256,10 @@ function UI:AttachAHBadge()
         GameTooltip:AddLine("Click to open Auctionator EzSync.", 0.62, 0.80, 1.0)
         GameTooltip:Show()
     end)
-    btn:SetScript("OnLeave", function()
+    btn:SetScript("OnLeave", function(selfBtn)
+        if selfBtn.SetBackdropBorderColor then
+            selfBtn:SetBackdropBorderColor(0.68, 0.54, 0.26, 0.95)
+        end
         if GameTooltip and GameTooltip.Hide then GameTooltip:Hide() end
     end)
 
@@ -1246,6 +1276,7 @@ function UI:AttachAHBadge()
     end)
 
     self.ahBadge = btn
+    btn:Show()
     self:UpdateAHBadge()
     return btn
 end

@@ -54,6 +54,7 @@ def make_peer(
         size = {"w": 560, "h": 340}
         scale = {"v": 1.0}
         alpha = {"v": 1.0}
+        level = {"v": 1}
         w = lua.table()
 
         def register_event(_self, ev):
@@ -99,6 +100,8 @@ def make_peer(
         w.GetScale = lambda _self: scale["v"]
         w.SetAlpha = lambda _self, v: alpha.__setitem__("v", float(v))
         w.GetAlpha = lambda _self: alpha["v"]
+        w.SetFrameLevel = lambda _self, v: level.__setitem__("v", int(v))
+        w.GetFrameLevel = lambda _self: level["v"]
         w.SetPoint = noop
         w.SetAllPoints = noop
         w.ClearAllPoints = noop
@@ -602,6 +605,7 @@ def test_2_two_peer_process_scan_presence_and_kpi():
         ])
 
     bob_price_before = bob["ns"].Transport.stats.pricePktsSent
+    alice["fire_event"]("AUCTION_HOUSE_SHOW")
     alice_db = alice["lua"].globals().Auctionator.Database
     alice_db.ProcessScan(alice_db, idx_tbl)
     alice["run_timers"](1.0)  # runs ProcessScan async SetPrice tick (must NOT double-broadcast)
@@ -837,6 +841,7 @@ def test_6_p3_bnet_turbo_and_delta():
     idx_tbl = ez["lua"].table()
     for r in base_recs:
         idx_tbl[str(r["id"])] = ez["lua"].table_from([ez["lua"].table(price=r["price"], available=1)])
+    ez["fire_event"]("AUCTION_HOUSE_SHOW")
     ez_db = ez["lua"].globals().Auctionator.Database
     ez_db.ProcessScan(ez_db, idx_tbl)
     ez["run_timers"](1.0)
@@ -1724,7 +1729,9 @@ def test_12_auto_two_way_sync():
 
 def test_13_zero_stutter_async_61k():
     print("[Test 13] Zero-stutter frame-budgeted async sync & UI data timestamps (61.4k items)...")
+    import gc
     import time as _time
+    gc.collect()
     p = make_peer("Async61k", bnet_friends=[{"name": "Sacerdote Paccalode", "gameID": 202}])
     lua = p["lua"]
     lua.globals()._py_prof_now = lambda: _time.perf_counter() * 1000.0
@@ -1808,6 +1815,7 @@ def test_13_zero_stutter_async_61k():
     for r in make_records(500, seed=505, base_min=p["state"]["now"] // 60):
         dk = ns.Codec.FormatDBKey(r["id"] + 40000, 0, None)
         scan_idx[dk] = lua.table_from([lua.table(price=r["price"], available=r["qty"])])
+    p["fire_event"]("AUCTION_HOUSE_SHOW")
     adb = lua.globals().Auctionator.Database
     adb.ProcessScan(adb, scan_idx)
     p["run_timers"](0.5)  # Auctionator SetPrice ticks fire while async "scan" job is still queued
@@ -1875,6 +1883,7 @@ def test_14_preserve_real_ah_timestamps():
         idx_c[c["ns"].Codec.FormatDBKey(r["id"], r["keyKind"], r["keyExtra"])] = c["lua"].table_from([
             c["lua"].table(price=r["price"] + 1234, available=1)
         ])
+    c["fire_event"]("AUCTION_HOUSE_SHOW")
     c_db = c["lua"].globals().Auctionator.Database
     c_db.ProcessScan(c_db, idx_c)
     c["run_timers"](1.0)
@@ -2010,14 +2019,104 @@ def test_15_tooltip_age_ah_badge_and_suffix_names():
     g.Auctionator.Tooltip.ShowTipWithPricingDBKey(g.GameTooltip, lua.table_from(["12345"]), "item:12345", 1)
     assert len(tt_lines) == 0, f"Expected no tooltip line when toggle off, got {tt_lines}"
 
-    # 2) AH window freshness badge tracks dbBaselineTs (NOT single-item lastSyncAt)
+    # 2) AH window freshness badge tracks dbBaselineTs (NOT single-item lastSyncAt) + sits above NineSlice/CloseButton
+    g.AuctionHouseFrame.NineSlice = g.CreateFrame("Frame", None, g.AuctionHouseFrame)
+    g.AuctionHouseFrame.NineSlice.SetFrameLevel(g.AuctionHouseFrame.NineSlice, 500)
+    g.AuctionHouseFrame.CloseButton = g.CreateFrame("Button", None, g.AuctionHouseFrame)
+    g.AuctionHouseFrame.CloseButton.SetFrameLevel(g.AuctionHouseFrame.CloseButton, 510)
+
+    # 2a) External login importer calling ProcessScan OUTSIDE the Auction House MUST be ignored
+    ext_idx = lua.table()
+    for r in make_records(500, seed=901, base_min=t_now // 60):
+        ext_idx[str(r["id"])] = lua.table_from([lua.table(price=r["price"], available=1)])
+    m.lastLocalScanAt = 0
+    m.localFullScans = 0
+    m.dbBaselineTs = 0
+    p["state"]["sent_messages"].clear()
+    ns.Transport.stats.itemsSent = 0
+    g.AuctionHouseFrame.Hide(g.AuctionHouseFrame)
+    g.Auctionator.Database.ProcessScan(g.Auctionator.Database, ext_idx)
+    p["run_timers"](1.0)
+    assert ns.Transport.stats.itemsSent == 0, f"External login ProcessScan leaked! itemsSent={ns.Transport.stats.itemsSent}"
+    assert m.lastLocalScanAt == 0 and m.localFullScans == 0, "External login ProcessScan stamped lastLocalScanAt!"
+
+    # 2b) EventBus: 40-item Shopping search inside AH does NOT advance Full DB Scan; ScanStart->ProcessScan->ScanComplete DOES
+    g.Auctionator.FullScan = lua.table(Events=lua.table(
+        ScanStart="replicate_scan_start",
+        ScanComplete="replicate_scan_complete",
+        ScanFailed="replicate_scan_failed",
+    ))
+    g.Auctionator.IncrementalScan = lua.table(Events=lua.table(
+        ScanStart="full_incremental_scan_start",
+        ScanComplete="full_incremental_scan_complete",
+        ScanFailed="full_incremental_scan_failed",
+    ))
+    eb_listeners = {}
+    def _eb_reg(_self, listener, evs):
+        for i in range(1, len(evs) + 1):
+            eb_listeners.setdefault(evs[i], []).append(listener)
+    def _eb_fire(ev_name):
+        for lst in eb_listeners.get(ev_name, []):
+            lst.ReceiveEvent(lst, ev_name)
+    g._py_eb_reg = _eb_reg
+    lua.execute("""
+        Auctionator.EventBus = {
+            Register = function(self, listener, evs) _py_eb_reg(self, listener, evs) end
+        }
+    """)
+    ns.Bridge.eventBusHooked = False
+    ns.Bridge.AttachEventBusHook(ns.Bridge)
+    assert ns.Bridge.eventBusHooked is True
+
+    m.dbBaselineTs = t_now - 7200  # exactly 2h ago
+    m.dbBaselineOwn = True
+    m.lastLocalScanAt = t_now - 7200
+    m.localFullScans = 1
+    g.AuctionHouseFrame.Show(g.AuctionHouseFrame)
+    p["fire_event"]("AUCTION_HOUSE_SHOW")
+
+    shop_idx = lua.table()
+    for r in make_records(40, seed=902, base_min=t_now // 60):
+        shop_idx[str(r["id"] + 80000)] = lua.table_from([lua.table(price=r["price"], available=1)])
+    g.Auctionator.Database.ProcessScan(g.Auctionator.Database, shop_idx)
+    p["run_timers"](1.0)
+    assert m.localFullScans == 1 and m.dbBaselineTs == (t_now - 7200), (
+        f"Shopping search falsely bumped Full Scan! scans={m.localFullScans} base={m.dbBaselineTs}"
+    )
+
+    _eb_fire("replicate_scan_start")
+    g.Auctionator.Database.ProcessScan(g.Auctionator.Database, shop_idx)
+    _eb_fire("replicate_scan_complete")
+    p["run_timers"](1.0)
+    assert m.localFullScans == 2 and m.lastLocalScanAt == t_now and m.dbBaselineTs == t_now, (
+        f"Real Full Scan via EventBus did not update baseline! scans={m.localFullScans} last={m.lastLocalScanAt}"
+    )
+
+    # 2c) SavedState self-healing: poisoned 5m-ago login timestamp heals back to real 13h scan
+    g.Auctionator.SavedState = lua.table(TimeOfLastReplicateScan=t_now - (13 * 3600))
+    m.lastLocalScanAt = t_now - 300
+    m.dbBaselineTs = t_now - 300
+    m.dbBaselineOwn = True
+    healed_ts, healed_own = ns.FullScanBaselineAt(ns)
+    assert healed_ts == t_now - (13 * 3600) and healed_own is True, (
+        f"SavedState self-heal failed! got ts={healed_ts}, own={healed_own}"
+    )
+    ns.UI.UpdateAHBadge(ns.UI)
+    assert ns.UI.ahBadge._text.GetText(ns.UI.ahBadge._text) == "EzSync DB: 13h ago", (
+        f"Expected healed badge 'EzSync DB: 13h ago', got '{ns.UI.ahBadge._text.GetText(ns.UI.ahBadge._text)}'"
+    )
+
+    # 2d) Badge frame level strictly above NineSlice (500) and CloseButton (510)
+    badge = ns.UI.ahBadge
+    assert badge is not None, "AH freshness badge did not attach on AUCTION_HOUSE_SHOW!"
+    assert badge.GetFrameLevel(badge) > 510, f"Badge frame level {badge.GetFrameLevel(badge)} must be > 510!"
+
+    # Also verify exact 2h badge label when baseline is 2h ago and single-item sync happened 10s ago
+    g.Auctionator.SavedState = None
     m.dbBaselineTs = t_now - 7200  # exactly 2h ago
     m.lastLocalScanAt = 0
     m.lastSyncAt = t_now - 10  # recent 1-item sync must NOT fool the DB freshness badge!
-    p["state"]["npc_faction"] = "Horde"
-    p["fire_event"]("AUCTION_HOUSE_SHOW")
-    badge = ns.UI.ahBadge
-    assert badge is not None, "AH freshness badge did not attach on AUCTION_HOUSE_SHOW!"
+    ns.UI.UpdateAHBadge(ns.UI)
     b_txt = badge._text.GetText(badge._text)
     assert "EzSync DB: 2h ago" == b_txt, f"Expected 'EzSync DB: 2h ago', got '{b_txt}'"
 

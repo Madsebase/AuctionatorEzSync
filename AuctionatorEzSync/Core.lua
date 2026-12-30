@@ -142,6 +142,8 @@ local _, _, _, tocVersion = GetBuildInfo()
 AS.toc = tocVersion or 0
 AS.isForever = type(tocVersion) == "number" and tocVersion >= 16000 and tocVersion < 17000
 AS.atNeutralAH = false
+AS.atAuctionHouse = false
+AS.ahClosedAt = 0
 
 AS.defaults = {
     settings = {
@@ -226,14 +228,51 @@ function AS:LastSyncAt()
     return latest > 0 and latest or nil
 end
 
+function AS.GetAuctionatorLastFullScan()
+    local Auc = AS.GetAuctionator()
+    local ss = Auc and Auc.SavedState
+    if type(ss) ~= "table" then return nil end
+    local best = math.max(
+        tonumber(ss.TimeOfLastReplicateScan) or 0,
+        tonumber(ss.TimeOfLastGetAllScan) or 0,
+        tonumber(ss.TimeOfLastBrowseScan) or 0,
+        tonumber(ss.TimeOfBrowseScan) or 0
+    )
+    return best > 0 and best or nil
+end
+
+function AS:ReconcileFullScanBaseline()
+    local aucScan = AS.GetAuctionatorLastFullScan()
+    local m = self:Metrics()
+    if not m or not aucScan then return end
+    if (m.lastLocalScanAt or 0) > aucScan + 120 then
+        m.lastLocalScanAt = aucScan
+        if m.dbBaselineOwn == true and (m.dbBaselineTs or 0) > aucScan + 120 then
+            m.dbBaselineTs = aucScan
+        end
+        local ls = m.lastScan
+        if type(ls) == "table" and (ls.ts or 0) > aucScan + 120 then
+            m.lastScan = nil
+        end
+    end
+end
+
 function AS:FullScanBaselineAt()
+    self:ReconcileFullScanBaseline()
     local m = self:Metrics()
     if not m then return nil, false end
     local localTs = m.lastLocalScanAt or 0
     local baseTs = m.dbBaselineTs or 0
-    local best = math.max(localTs, baseTs)
-    if best <= 0 then return nil, false end
-    local isOwn = (localTs >= baseTs and localTs > 0) or (m.dbBaselineOwn == true)
+    local peerBulkTs = m.lastBulkPeerTs or 0
+    local best = math.max(localTs, baseTs, peerBulkTs)
+    if best <= 0 then
+        local aucScan = AS.GetAuctionatorLastFullScan()
+        if aucScan and (not self.Bridge or self.Bridge:GetDBItemCount() > 0) then
+            return aucScan, true
+        end
+        return nil, false
+    end
+    local isOwn = (localTs >= best and localTs > 0) or (m.dbBaselineOwn == true and baseTs >= best and baseTs > 0)
     return best, isOwn
 end
 
@@ -521,11 +560,22 @@ local function checkNeutralAH()
     return false
 end
 
+function AS:IsAtAuctionHouse()
+    if self.atAuctionHouse == true then return true end
+    local ahFrame = rawget(_G, "AuctionHouseFrame")
+    if ahFrame and ahFrame.IsShown and ahFrame:IsShown() then return true end
+    if (self.ahClosedAt or 0) > 0 and (time() - self.ahClosedAt) <= 15 then return true end
+    if self.Bridge and self.Bridge.fullScanActive == true then return true end
+    return false
+end
+
 function AS:IsNeutralAH()
     return self.isForever and self.atNeutralAH == true
 end
 
 AS:On("AUCTION_HOUSE_SHOW", function()
+    AS.atAuctionHouse = true
+    AS.ahClosedAt = 0
     local was = AS.atNeutralAH
     AS.atNeutralAH = checkNeutralAH()
     if AS.atNeutralAH then
@@ -537,10 +587,28 @@ AS:On("AUCTION_HOUSE_SHOW", function()
 end)
 
 AS:On("AUCTION_HOUSE_CLOSED", function()
+    AS.atAuctionHouse = false
+    AS.ahClosedAt = time()
     if AS.atNeutralAH then
         AS.atNeutralAH = false
         AS:LogFeed("Resumed after leaving Neutral Auction House.", "info")
         AS:Fire("HOUSE_CHANGED", false)
+    end
+end)
+
+AS:On("PLAYER_INTERACTION_MANAGER_FRAME_SHOW", function(iType)
+    local pit = Enum and rawget(Enum, "PlayerInteractionType")
+    if pit and iType == pit.Auctioneer then
+        AS.atAuctionHouse = true
+        AS.ahClosedAt = 0
+    end
+end)
+
+AS:On("PLAYER_INTERACTION_MANAGER_FRAME_HIDE", function(iType)
+    local pit = Enum and rawget(Enum, "PlayerInteractionType")
+    if pit and iType == pit.Auctioneer then
+        AS.atAuctionHouse = false
+        AS.ahClosedAt = time()
     end
 end)
 
@@ -566,6 +634,7 @@ AS:On("PLAYER_LOGIN", function()
     AS.marketTag = nil
     AS.marketKey = AS:MarketKey()
     AS.marketTag = AS.HashTag(AS.marketKey)
+    AS:ReconcileFullScanBaseline()
     AS:LogFeed("Connected on " .. AS.marketKey .. ".", "info")
     AS:Fire("MARKET_READY")
 end)

@@ -17,6 +17,8 @@ local Bridge = {
     lastDbCountAt = 0,
     lastScanFinishedAt = 0,
     tooltipHooked = false,
+    eventBusHooked = false,
+    fullScanActive = false,
 }
 AS.Bridge = Bridge
 
@@ -144,7 +146,7 @@ end
 
 -- Exact Auctionator.DatabaseMixin:ProcessScan input shape:
 -- itemIndexes[dbKey] = { { price = number, available = number }, ... }
-local function processScanBody(itemIndexes)
+local function processScanBody(itemIndexes, isExplicitFull)
     local scanTs = now()
     local recs = {}
     local recKeys = {}
@@ -180,7 +182,13 @@ local function processScanBody(itemIndexes)
     end
 
     if #recs > 0 then
-        local isFull = #recs >= 25
+        local isFull = (isExplicitFull == true) or (not Bridge.eventBusHooked and #recs >= 25)
+        if not isFull then
+            local ovCap = math.min(#recKeys, 100)
+            for i = 1, ovCap do
+                saveScanOverride(recKeys[i], scanTs)
+            end
+        end
         local toBroadcast = {}
         for i = 1, #recs do
             local r = recs[i]
@@ -200,14 +208,12 @@ local function processScanBody(itemIndexes)
         end
 
         local m = AS:Metrics()
-        if m then
-            if isFull then
-                Bridge.sessionScans = Bridge.sessionScans + 1
-                m.localFullScans = (m.localFullScans or 0) + 1
-                m.lastLocalScanAt = scanTs
-                updateBulkBaseline(scanTs, true)
-                Bridge.lastScanFinishedAt = now()
-            end
+        if m and isFull then
+            Bridge.sessionScans = Bridge.sessionScans + 1
+            m.localFullScans = (m.localFullScans or 0) + 1
+            m.lastLocalScanAt = scanTs
+            updateBulkBaseline(scanTs, true)
+            Bridge.lastScanFinishedAt = now()
             m.lastScan = {
                 ts = scanTs,
                 items = #recs,
@@ -216,7 +222,7 @@ local function processScanBody(itemIndexes)
             }
         end
         if #toBroadcast > 0 and AS.Transport and AS.Transport.BroadcastScan then
-            local scanRec = m and m.lastScan
+            local scanRec = (m and isFull) and m.lastScan or nil
             local pkts = AS.Transport:BroadcastScan(toBroadcast, isFull, nil, {
                 onDone = function(sentPkts)
                     if scanRec then scanRec.packets = sentPkts or 0 end
@@ -234,7 +240,8 @@ local function processScanBody(itemIndexes)
 end
 
 local function onHookedProcessScan(_, itemIndexes)
-    if Bridge.injecting or AS:IsNeutralAH() or type(itemIndexes) ~= "table" then return end
+    if Bridge.injecting or AS:IsNeutralAH() or not AS:IsAtAuctionHouse() or type(itemIndexes) ~= "table" then return end
+    local isExplicitFull = (Bridge.fullScanActive == true)
     if AS.USE_ASYNC and not coroutine.running() then
         local nCheck = 0
         for _ in pairs(itemIndexes) do
@@ -243,17 +250,17 @@ local function onHookedProcessScan(_, itemIndexes)
         end
         if nCheck > 200 then
             AS:RunAsync("scan", function()
-                processScanBody(itemIndexes)
+                processScanBody(itemIndexes, isExplicitFull)
             end)
             return
         end
     end
-    processScanBody(itemIndexes)
+    processScanBody(itemIndexes, isExplicitFull)
 end
 
 -- Captures live single-item AH lookups (Shopping / Selling tabs) and deduplicates ProcessScan ticks.
 local function onHookedSetPrice(_, dbKey, buyoutPrice, available)
-    if Bridge.injecting or AS:IsNeutralAH() then return end
+    if Bridge.injecting or AS:IsNeutralAH() or not AS:IsAtAuctionHouse() then return end
     if AS.HasAsyncJob and AS:HasAsyncJob("scan") then return end
     if type(dbKey) ~= "string" or type(buyoutPrice) ~= "number" or buyoutPrice <= 0 then return end
     local floorPrice = math.floor(buyoutPrice)
@@ -338,6 +345,65 @@ function Bridge:AttachTooltipHook()
     AS:Debug("Hooked Auctionator tooltip age.")
 end
 
+function Bridge:AttachEventBusHook()
+    if self.eventBusHooked then return end
+    local Auc = AS.GetAuctionator()
+    local bus = Auc and Auc.EventBus
+    if type(bus) ~= "table" or type(bus.Register) ~= "function" then return end
+
+    local startEvents = {}
+    local completeEvents = {}
+    local failEvents = {}
+    local evList = {}
+
+    local function collectGroup(tbl)
+        if type(tbl) ~= "table" or type(tbl.Events) ~= "table" then return end
+        local evs = tbl.Events
+        if evs.ScanStart then
+            startEvents[evs.ScanStart] = true
+            evList[#evList + 1] = evs.ScanStart
+        end
+        if evs.ScanComplete then
+            completeEvents[evs.ScanComplete] = true
+            evList[#evList + 1] = evs.ScanComplete
+        end
+        if evs.ScanFailed then
+            failEvents[evs.ScanFailed] = true
+            evList[#evList + 1] = evs.ScanFailed
+        end
+    end
+
+    collectGroup(Auc.FullScan)
+    collectGroup(Auc.IncrementalScan)
+    if #evList == 0 then return end
+
+    self.eventBusHooked = true
+    local listener = {
+        ReceiveEvent = function(_, eventName)
+            if startEvents[eventName] then
+                Bridge.fullScanActive = true
+            elseif failEvents[eventName] then
+                Bridge.fullScanActive = false
+            elseif completeEvents[eventName] then
+                Bridge.fullScanActive = false
+                local m = AS:Metrics()
+                if m and not AS:IsNeutralAH() then
+                    local t = now()
+                    if (t - (m.lastLocalScanAt or 0)) > 30 then
+                        m.lastLocalScanAt = t
+                        updateBulkBaseline(t, true)
+                        Bridge.sessionScans = Bridge.sessionScans + 1
+                        m.localFullScans = (m.localFullScans or 0) + 1
+                        AS:Fire("STATS_UPDATED")
+                    end
+                end
+            end
+        end,
+    }
+    pcall(bus.Register, bus, listener, evList)
+    AS:Debug("Hooked Auctionator EventBus full-scan events.")
+end
+
 function Bridge:Attach()
     local Auc = AS.GetAuctionator()
     if self.hooked or not Auc or not Auc.Database then return end
@@ -351,6 +417,7 @@ function Bridge:Attach()
             pcall(hooksecurefunc, Auc.Database, "SetPrice", onHookedSetPrice)
         end
     end
+    self:AttachEventBusHook()
     self:AttachTooltipHook()
     AS:Debug("Hooked Auctionator database.")
 end
@@ -631,6 +698,9 @@ function Bridge:ApplyPeerRecords(sender, records)
                 local entry = merged[k]
                 if entry then saveScanOverride(entry.dbKey, entry.ts) end
             end
+        end
+        if applied >= 500 and batchMinTs and m and batchMinTs > (m.lastBulkPeerTs or 0) then
+            m.lastBulkPeerTs = batchMinTs
         end
         local oldIdx = 1
         while #merged < MAX_RECENT_PRICES and self.recentPrices[oldIdx] do
