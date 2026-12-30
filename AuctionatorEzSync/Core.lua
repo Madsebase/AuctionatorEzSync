@@ -3,7 +3,9 @@ local ADDON_NAME, AS = ...
 _G.AuctionatorEzSync = AS
 
 AS.name = ADDON_NAME
-AS.version = "0.8.1"
+local getMeta = (C_AddOns and C_AddOns.GetAddOnMetadata) or rawget(_G, "GetAddOnMetadata")
+local metaVer = (type(getMeta) == "function") and select(2, pcall(getMeta, ADDON_NAME, "Version")) or nil
+AS.version = (type(metaVer) == "string" and metaVer ~= "" and not metaVer:find("@", 1, true)) and metaVer or "0.8.2"
 AS.MAX_AGE_SECONDS = 6 * 3600
 AS.FRAME_BUDGET_MS = 3.0
 local profFn = rawget(_G, "debugprofilestop")
@@ -142,6 +144,8 @@ local _, _, _, tocVersion = GetBuildInfo()
 AS.toc = tocVersion or 0
 AS.isForever = type(tocVersion) == "number" and tocVersion >= 16000 and tocVersion < 17000
 AS.atNeutralAH = false
+AS.atAuctionHouse = false
+AS.ahClosedAt = 0
 
 AS.defaults = {
     settings = {
@@ -224,6 +228,64 @@ function AS:LastSyncAt()
         if type(lr) == "table" and (lr.ts or 0) > latest then latest = lr.ts end
     end
     return latest > 0 and latest or nil
+end
+
+function AS.GetAuctionatorLastFullScan()
+    local Auc = AS.GetAuctionator()
+    local ss = Auc and Auc.SavedState
+    if type(ss) ~= "table" then return nil end
+    local best = math.max(
+        tonumber(ss.TimeOfLastReplicateScan) or 0,
+        tonumber(ss.TimeOfLastGetAllScan) or 0,
+        tonumber(ss.TimeOfLastBrowseScan) or 0,
+        tonumber(ss.TimeOfBrowseScan) or 0
+    )
+    return best > 0 and best or nil
+end
+
+function AS:ReconcileFullScanBaseline()
+    local m = self:Metrics()
+    if not m then return end
+    m.lastBulkPeerTs = nil
+    local Auc = AS.GetAuctionator()
+    local ss = Auc and Auc.SavedState
+    if type(ss) ~= "table" then return end
+    local aucScan = AS.GetAuctionatorLastFullScan()
+    if aucScan then
+        if (m.lastLocalScanAt or 0) > aucScan + 900 then
+            m.lastLocalScanAt = aucScan
+            if m.dbBaselineOwn == true and (m.dbBaselineTs or 0) > aucScan + 900 then
+                m.dbBaselineTs = aucScan
+            end
+            local ls = m.lastScan
+            if type(ls) == "table" and (ls.ts or 0) > aucScan + 900 then
+                m.lastScan = nil
+            end
+        end
+    else
+        if (m.lastLocalScanAt or 0) > 0 then
+            m.lastLocalScanAt = 0
+            if m.dbBaselineOwn == true then
+                m.dbBaselineTs = 0
+                m.dbBaselineOwn = false
+            end
+            m.lastScan = nil
+        end
+    end
+end
+
+function AS:FullScanBaselineAt()
+    self:ReconcileFullScanBaseline()
+    local m = self:Metrics()
+    if not m then return nil, false end
+    local localTs = m.lastLocalScanAt or 0
+    local baseTs = m.dbBaselineTs or 0
+    local best = math.max(localTs, baseTs)
+    if best <= 0 then
+        return nil, false
+    end
+    local isOwn = (localTs >= best and localTs > 0) or (m.dbBaselineOwn == true and baseTs >= best and baseTs > 0)
+    return best, isOwn
 end
 
 ---------------------------------------------------------------------------
@@ -345,6 +407,23 @@ function AS.RelAge(ts, verbose)
         s = math.floor(d / 3600) .. "h"
     end
     return verbose and (s .. " ago") or s
+end
+
+function AS.FmtPreciseAge(ts)
+    if type(ts) ~= "number" or ts <= 0 then return nil end
+    local d = math.max(0, time() - ts)
+    if d >= 86400 then return nil end
+    if d < 15 then return "just now" end
+    if d < 60 then return "< 1m ago" end
+    if d < 3600 then
+        return math.floor(d / 60) .. "m ago"
+    end
+    local h = math.floor(d / 3600)
+    local mins = math.floor((d % 3600) / 60)
+    if mins > 0 then
+        return h .. "h " .. mins .. "m ago"
+    end
+    return h .. "h ago"
 end
 
 function AS.ClockText(ts, withSec)
@@ -493,11 +572,22 @@ local function checkNeutralAH()
     return false
 end
 
+function AS:IsAtAuctionHouse()
+    if self.atAuctionHouse == true then return true end
+    local ahFrame = rawget(_G, "AuctionHouseFrame")
+    if ahFrame and ahFrame.IsShown and ahFrame:IsShown() then return true end
+    if (self.ahClosedAt or 0) > 0 and (time() - self.ahClosedAt) <= 15 then return true end
+    if self.Bridge and self.Bridge.fullScanActive == true then return true end
+    return false
+end
+
 function AS:IsNeutralAH()
     return self.isForever and self.atNeutralAH == true
 end
 
-AS:On("AUCTION_HOUSE_SHOW", function()
+local function onAHOpen()
+    AS.atAuctionHouse = true
+    AS.ahClosedAt = 0
     local was = AS.atNeutralAH
     AS.atNeutralAH = checkNeutralAH()
     if AS.atNeutralAH then
@@ -506,13 +596,32 @@ AS:On("AUCTION_HOUSE_SHOW", function()
     if was ~= AS.atNeutralAH then
         AS:Fire("HOUSE_CHANGED", AS.atNeutralAH)
     end
-end)
+end
 
-AS:On("AUCTION_HOUSE_CLOSED", function()
+local function onAHClose()
+    AS.atAuctionHouse = false
+    AS.ahClosedAt = time()
     if AS.atNeutralAH then
         AS.atNeutralAH = false
         AS:LogFeed("Resumed after leaving Neutral Auction House.", "info")
         AS:Fire("HOUSE_CHANGED", false)
+    end
+end
+
+AS:On("AUCTION_HOUSE_SHOW", onAHOpen)
+AS:On("AUCTION_HOUSE_CLOSED", onAHClose)
+
+AS:On("PLAYER_INTERACTION_MANAGER_FRAME_SHOW", function(iType)
+    local pit = Enum and rawget(Enum, "PlayerInteractionType")
+    if pit and iType == pit.Auctioneer then
+        onAHOpen()
+    end
+end)
+
+AS:On("PLAYER_INTERACTION_MANAGER_FRAME_HIDE", function(iType)
+    local pit = Enum and rawget(Enum, "PlayerInteractionType")
+    if pit and iType == pit.Auctioneer then
+        onAHClose()
     end
 end)
 
@@ -538,6 +647,7 @@ AS:On("PLAYER_LOGIN", function()
     AS.marketTag = nil
     AS.marketKey = AS:MarketKey()
     AS.marketTag = AS.HashTag(AS.marketKey)
+    AS:ReconcileFullScanBaseline()
     AS:LogFeed("Connected on " .. AS.marketKey .. ".", "info")
     AS:Fire("MARKET_READY")
 end)

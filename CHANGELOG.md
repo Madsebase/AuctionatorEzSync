@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.8.2
+
+### New Features
+- **Added an EzSync freshness badge inside the Auction House window** showing how old your full database scan is (color-coded green under 2 hours, yellow for 2–6 hours, red over 6 hours) so you know right away whether you need to run a Full Scan – hover it to see full scan age, latest sync time, status, and online allies, or click it to open Auctionator EzSync.
+- **Added exact Auction Age on item tooltips:** For items scanned today, Auctionator's tooltip *Auction Age* line now shows the real time since the item was scanned (such as *14m ago* or *2h 10m ago*) instead of *0 days*, while respecting Auctionator's own tooltip toggle and falling back to days for older scans.
+
+### Improvements
+- **Changed random-enchant labels on Price Stats to show real names:** Items in **Latest Received Prices** now show readable WoW: Forever suffix names (such as *of the Whale* or *of Frozen Wrath*) instead of raw `[gr:XX]` tags, making it clear why different rolls of the same base item vary widely in price – with zero slowdown to syncing.
+
+### Bug Fixes
+- **Fixed a bug where** background price-import addons running at login (or via slash commands at the Auction House) and partial Shopping searches could overwrite your Full DB Scan timestamp or trigger false price broadcasts – your Auction House freshness badge and scan stats now always reflect your real Full Scan.
+- **Fixed a bug where** older database prices without a verified scan time could still be shared as 30 minutes old, and where partial incoming updates could make the whole Auction House database look freshly scanned.
+- **Fixed a bug where** fresh single-item prices packed alongside an older Full Scan could inherit the older timestamp, and where slow Incremental Full Scans (over 2 minutes) or alt characters on other realms could show incorrect scan times.
+- **Fixed a bug where** repeat sync checks every 5 minutes could re-send unchanged prices, hidden-channel requests from strangers could also send duplicate bursts to your Battle.net friends, and throttled channel packets could be dropped without retrying.
+- **Fixed a bug where** opening a Neutral Auction House could miss the pause check, loading before Auctionator could skip hooking your database, combat could waste channel-reordering attempts, and manual clipboard imports could be blocked or muted by outlier protection.
+
+### Update Notes
+- Run `/reload` (or restart World of Warcraft) after updating so the Auction House freshness badge, exact tooltip ages, and cleaner background syncing take effect.
+
 ## v0.8.1
 
 ### Bug Fixes

@@ -16,11 +16,16 @@ local Bridge = {
     lastDbCountVer = -1,
     lastDbCountAt = 0,
     lastScanFinishedAt = 0,
+    tooltipHooked = false,
+    eventBusHooked = false,
+    fullScanActive = false,
+    overridesHydrated = false,
 }
 AS.Bridge = Bridge
 
 local MAX_RECENT_PRICES = 25
 local MAX_SCAN_OVERRIDES = 300
+local peerBurst = nil
 
 local OWN_GRACE_SECONDS = 240 -- Keep our own scan over a peer record within 4 min.
 local DEDUP_SECONDS = 5       -- ProcessScan invokes SetPrice asynchronously; avoid double-sending.
@@ -37,7 +42,34 @@ local function getScanDay(ts)
     return nil
 end
 
-local function saveScanOverride(dbKey, scanTs)
+local function pruneScanOverrides()
+    local m = AS:Metrics()
+    local ov = m and m.scanOverrides
+    if type(ov) ~= "table" then return end
+    local count = 0
+    for _ in pairs(ov) do count = count + 1 end
+    if count <= MAX_SCAN_OVERRIDES then return end
+    local baseTs = m.dbBaselineTs or 0
+    local t = now()
+    local maxAge = AS.MAX_AGE_SECONDS
+    local live = {}
+    for k, minVal in pairs(ov) do
+        local ts = (type(minVal) == "number") and (minVal * 60) or 0
+        if ts <= baseTs or (t - ts) > maxAge then
+            ov[k] = nil
+        else
+            live[#live + 1] = { k = k, min = minVal }
+        end
+    end
+    if #live > MAX_SCAN_OVERRIDES then
+        table.sort(live, function(a, b) return a.min < b.min end)
+        for i = 1, #live - MAX_SCAN_OVERRIDES do
+            ov[live[i].k] = nil
+        end
+    end
+end
+
+local function saveScanOverride(dbKey, scanTs, deferPrune)
     if type(dbKey) ~= "string" or type(scanTs) ~= "number" or scanTs <= 0 then return end
     local m = AS:Metrics()
     if not m then return end
@@ -49,26 +81,8 @@ local function saveScanOverride(dbKey, scanTs)
         m.scanOverrides = ov
     end
     ov[dbKey] = math.floor(scanTs / 60)
-    local count = 0
-    for _ in pairs(ov) do count = count + 1 end
-    if count > MAX_SCAN_OVERRIDES then
-        local t = now()
-        local maxAge = AS.MAX_AGE_SECONDS
-        local live = {}
-        for k, minVal in pairs(ov) do
-            local ts = (type(minVal) == "number") and (minVal * 60) or 0
-            if ts <= baseTs or (t - ts) > maxAge then
-                ov[k] = nil
-            else
-                live[#live + 1] = { k = k, min = minVal }
-            end
-        end
-        if #live > MAX_SCAN_OVERRIDES then
-            table.sort(live, function(a, b) return a.min < b.min end)
-            for i = 1, #live - MAX_SCAN_OVERRIDES do
-                ov[live[i].k] = nil
-            end
-        end
+    if not deferPrune then
+        pruneScanOverrides()
     end
 end
 
@@ -95,6 +109,7 @@ local function hydrateOverrides()
     if not m or type(m.scanOverrides) ~= "table" then return end
     local Auc = AS.GetAuctionator()
     local adb = Auc and Auc.Database and Auc.Database.db
+    if type(adb) ~= "table" then return end
     local t = now()
     local maxAge = AS.MAX_AGE_SECONDS
     local baseTs = m.dbBaselineTs or 0
@@ -102,7 +117,7 @@ local function hydrateOverrides()
         local ts = (type(minVal) == "number") and (minVal * 60) or 0
         if ts <= baseTs or ts > t or (t - ts) > maxAge then
             m.scanOverrides[dbKey] = nil
-        elseif type(adb) == "table" and not Bridge.localMeta[dbKey] then
+        elseif not Bridge.localMeta[dbKey] then
             local entry = adb[dbKey]
             if type(entry) == "table" and type(entry.m) == "number" and entry.m > 0 then
                 Bridge.localMeta[dbKey] = {
@@ -114,6 +129,7 @@ local function hydrateOverrides()
             end
         end
     end
+    Bridge.overridesHydrated = true
 end
 
 local function recordLocal(dbKey, price, qty, isBulk)
@@ -143,7 +159,7 @@ end
 
 -- Exact Auctionator.DatabaseMixin:ProcessScan input shape:
 -- itemIndexes[dbKey] = { { price = number, available = number }, ... }
-local function processScanBody(itemIndexes)
+local function processScanBody(itemIndexes, isExplicitFull)
     local scanTs = now()
     local recs = {}
     local recKeys = {}
@@ -179,7 +195,14 @@ local function processScanBody(itemIndexes)
     end
 
     if #recs > 0 then
-        local isFull = #recs >= 25
+        local isFull = (isExplicitFull == true) or (not Bridge.eventBusHooked and #recs >= 25)
+        if not isFull then
+            local ovCap = math.min(#recKeys, 100)
+            for i = 1, ovCap do
+                saveScanOverride(recKeys[i], scanTs, true)
+            end
+            pruneScanOverrides()
+        end
         local toBroadcast = {}
         for i = 1, #recs do
             local r = recs[i]
@@ -198,15 +221,13 @@ local function processScanBody(itemIndexes)
             AS:LogFeed(string.format("Scanned %s items.", AS.FmtCount(#recs)), "tx")
         end
 
+        Bridge.lastScanFinishedAt = now()
         local m = AS:Metrics()
-        if m then
-            if isFull then
-                Bridge.sessionScans = Bridge.sessionScans + 1
-                m.localFullScans = (m.localFullScans or 0) + 1
-                m.lastLocalScanAt = scanTs
-                updateBulkBaseline(scanTs, true)
-                Bridge.lastScanFinishedAt = now()
-            end
+        if m and isFull then
+            Bridge.sessionScans = Bridge.sessionScans + 1
+            m.localFullScans = (m.localFullScans or 0) + 1
+            m.lastLocalScanAt = scanTs
+            updateBulkBaseline(scanTs, true)
             m.lastScan = {
                 ts = scanTs,
                 items = #recs,
@@ -215,7 +236,7 @@ local function processScanBody(itemIndexes)
             }
         end
         if #toBroadcast > 0 and AS.Transport and AS.Transport.BroadcastScan then
-            local scanRec = m and m.lastScan
+            local scanRec = (m and isFull) and m.lastScan or nil
             local pkts = AS.Transport:BroadcastScan(toBroadcast, isFull, nil, {
                 onDone = function(sentPkts)
                     if scanRec then scanRec.packets = sentPkts or 0 end
@@ -233,7 +254,15 @@ local function processScanBody(itemIndexes)
 end
 
 local function onHookedProcessScan(_, itemIndexes)
-    if Bridge.injecting or AS:IsNeutralAH() or type(itemIndexes) ~= "table" then return end
+    if Bridge.injecting or AS:IsNeutralAH() or not AS:IsAtAuctionHouse() or type(itemIndexes) ~= "table" then return end
+    local isExplicitFull = (Bridge.fullScanActive == true)
+    if Bridge.eventBusHooked and not isExplicitFull then
+        local nGuard = 0
+        for _ in pairs(itemIndexes) do
+            nGuard = nGuard + 1
+            if nGuard > 500 then return end
+        end
+    end
     if AS.USE_ASYNC and not coroutine.running() then
         local nCheck = 0
         for _ in pairs(itemIndexes) do
@@ -242,17 +271,17 @@ local function onHookedProcessScan(_, itemIndexes)
         end
         if nCheck > 200 then
             AS:RunAsync("scan", function()
-                processScanBody(itemIndexes)
+                processScanBody(itemIndexes, isExplicitFull)
             end)
             return
         end
     end
-    processScanBody(itemIndexes)
+    processScanBody(itemIndexes, isExplicitFull)
 end
 
 -- Captures live single-item AH lookups (Shopping / Selling tabs) and deduplicates ProcessScan ticks.
 local function onHookedSetPrice(_, dbKey, buyoutPrice, available)
-    if Bridge.injecting or AS:IsNeutralAH() then return end
+    if Bridge.injecting or AS:IsNeutralAH() or not AS:IsAtAuctionHouse() then return end
     if AS.HasAsyncJob and AS:HasAsyncJob("scan") then return end
     if type(dbKey) ~= "string" or type(buyoutPrice) ~= "number" or buyoutPrice <= 0 then return end
     local floorPrice = math.floor(buyoutPrice)
@@ -269,6 +298,133 @@ local function onHookedSetPrice(_, dbKey, buyoutPrice, available)
     end
 end
 
+function Bridge:GetItemScanTimestamp(dbKey)
+    if type(dbKey) ~= "string" or AS.IsSecret(dbKey) then return nil end
+    local t = now()
+    local meta = self.localMeta[dbKey]
+    if meta and type(meta.ts) == "number" and meta.ts > 0 and meta.ts <= t then
+        return meta.ts
+    end
+    local m = AS:Metrics()
+    if m and type(m.scanOverrides) == "table" and type(m.scanOverrides[dbKey]) == "number" then
+        local ts = m.scanOverrides[dbKey] * 60
+        if ts > 0 and ts <= t then
+            return ts
+        end
+    end
+    local baseTs = AS:FullScanBaselineAt()
+    if baseTs and baseTs <= t then
+        local baseDay = getScanDay(baseTs)
+        local todayDay = getScanDay(t)
+        if baseDay == nil or todayDay == nil or baseDay == todayDay then
+            return baseTs
+        end
+    end
+    return nil
+end
+
+local activeTooltipDBKey = nil
+
+function Bridge:AttachTooltipHook()
+    if self.tooltipHooked then return end
+    local Auc = AS.GetAuctionator()
+    local tt = Auc and Auc.Tooltip
+    if type(tt) ~= "table" or type(tt.ShowTipWithPricingDBKey) ~= "function" or type(tt.AddAuctionAgeTip) ~= "function" then
+        return
+    end
+    self.tooltipHooked = true
+
+    local origShowTip = tt.ShowTipWithPricingDBKey
+    tt.ShowTipWithPricingDBKey = function(tooltipFrame, dbKeys, itemLink, itemCount)
+        local prevKey = activeTooltipDBKey
+        activeTooltipDBKey = (type(dbKeys) == "table" and type(dbKeys[1]) == "string") and dbKeys[1] or nil
+        local ok, err = pcall(origShowTip, tooltipFrame, dbKeys, itemLink, itemCount)
+        activeTooltipDBKey = prevKey
+        if not ok then AS:Debug("tooltip: " .. tostring(err)) end
+    end
+
+    local origAddAge = tt.AddAuctionAgeTip
+    tt.AddAuctionAgeTip = function(tooltipFrame, auctionAge, auctionPrice, showUnknown)
+        if auctionAge == 0 and activeTooltipDBKey and tooltipFrame and tooltipFrame.AddDoubleLine then
+            local cfg = Auc.Config
+            local enabled = true
+            if type(cfg) == "table" and type(cfg.Get) == "function" and type(cfg.Options) == "table" and cfg.Options.AUCTION_AGE_TOOLTIPS then
+                local okCfg, val = pcall(cfg.Get, cfg.Options.AUCTION_AGE_TOOLTIPS)
+                if okCfg then enabled = (val == true) end
+            end
+            if not enabled then return end
+            local scanTs = Bridge:GetItemScanTimestamp(activeTooltipDBKey)
+            local ageStr = scanTs and AS.FmtPreciseAge(scanTs) or nil
+            if ageStr then
+                local ageLabel = rawget(_G, "AUCTIONATOR_L_AUCTION_AGE") or "Auction Age"
+                tooltipFrame:AddDoubleLine(ageLabel, "|cffffffff" .. ageStr .. "|r")
+                return
+            end
+        end
+        return origAddAge(tooltipFrame, auctionAge, auctionPrice, showUnknown)
+    end
+    AS:Debug("Hooked Auctionator tooltip age.")
+end
+
+function Bridge:AttachEventBusHook()
+    if self.eventBusHooked then return end
+    local Auc = AS.GetAuctionator()
+    local bus = Auc and Auc.EventBus
+    if type(bus) ~= "table" or type(bus.Register) ~= "function" then return end
+
+    local startEvents = {}
+    local completeEvents = {}
+    local failEvents = {}
+    local evList = {}
+
+    local function collectGroup(tbl)
+        if type(tbl) ~= "table" or type(tbl.Events) ~= "table" then return end
+        local evs = tbl.Events
+        if evs.ScanStart then
+            startEvents[evs.ScanStart] = true
+            evList[#evList + 1] = evs.ScanStart
+        end
+        if evs.ScanComplete then
+            completeEvents[evs.ScanComplete] = true
+            evList[#evList + 1] = evs.ScanComplete
+        end
+        if evs.ScanFailed then
+            failEvents[evs.ScanFailed] = true
+            evList[#evList + 1] = evs.ScanFailed
+        end
+    end
+
+    collectGroup(Auc.FullScan)
+    collectGroup(Auc.IncrementalScan)
+    if #evList == 0 then return end
+
+    self.eventBusHooked = true
+    local listener = {
+        ReceiveEvent = function(_, eventName)
+            if startEvents[eventName] then
+                Bridge.fullScanActive = true
+            elseif failEvents[eventName] then
+                Bridge.fullScanActive = false
+            elseif completeEvents[eventName] then
+                Bridge.fullScanActive = false
+                local m = AS:Metrics()
+                if m and not AS:IsNeutralAH() then
+                    local t = now()
+                    if (t - (m.lastLocalScanAt or 0)) > 30 then
+                        m.lastLocalScanAt = t
+                        updateBulkBaseline(t, true)
+                        Bridge.sessionScans = Bridge.sessionScans + 1
+                        m.localFullScans = (m.localFullScans or 0) + 1
+                        AS:Fire("STATS_UPDATED")
+                    end
+                end
+            end
+        end,
+    }
+    pcall(bus.Register, bus, listener, evList)
+    AS:Debug("Hooked Auctionator EventBus full-scan events.")
+end
+
 function Bridge:Attach()
     local Auc = AS.GetAuctionator()
     if self.hooked or not Auc or not Auc.Database then return end
@@ -281,6 +437,11 @@ function Bridge:Attach()
         if type(Auc.Database.SetPrice) == "function" then
             pcall(hooksecurefunc, Auc.Database, "SetPrice", onHookedSetPrice)
         end
+    end
+    self:AttachEventBusHook()
+    self:AttachTooltipHook()
+    if not self.overridesHydrated then
+        hydrateOverrides()
     end
     AS:Debug("Hooked Auctionator database.")
 end
@@ -352,16 +513,11 @@ function Bridge:CollectSnapshot(sinceTs, maxAge, opts)
     local m = AS:Metrics()
     local dayNum = getScanDay(t)
     local dayKey = dayNum and tostring(dayNum) or nil
-    -- Never use receive time (lastRecv.ts) as an item's real AH scan timestamp.
+    -- Never fabricate receive time or now-30m for unknown/older Auctionator.Database.db entries.
     local knownTs = math.max((m and m.lastLocalScanAt) or 0, (m and m.dbBaselineTs) or 0)
-    local knownDayNum = knownTs > 0 and getScanDay(knownTs) or nil
     local dbTs = nil
     if knownTs > 0 and knownTs <= t and (t - knownTs) <= maxAge then
         dbTs = knownTs
-    elseif knownTs == 0 or (dayNum ~= nil and knownDayNum ~= nil and knownDayNum < dayNum) then
-        local dayStart = (dayNum and Auc and Auc.Constants and Auc.Constants.SCAN_DAY_0)
-            and (Auc.Constants.SCAN_DAY_0 + dayNum * 86400) or (t - 1800)
-        dbTs = math.max(dayStart, t - 1800)
     end
     local includeDB = (sinceTs == 0) or (opts.includeDB == true)
     if type(adb) == "table" and includeDB and dbTs and dbTs >= sinceTs and (t - dbTs) <= maxAge and (not limit or #out < limit) then
@@ -427,10 +583,11 @@ end
 ---------------------------------------------------------------------------
 -- Apply inbound peer records into Auctionator via Database:SetPrice
 ---------------------------------------------------------------------------
-function Bridge:ApplyPeerRecords(sender, records)
+function Bridge:ApplyPeerRecords(sender, records, opts)
     if AS:IsNeutralAH() or type(records) ~= "table" or #records == 0 then
         return 0
     end
+    local skipCheck = type(opts) == "table" and opts.trusted == true
     local Auc = AS.GetAuctionator()
     local adb = Auc and Auc.Database
     if not adb or type(adb.SetPrice) ~= "function" then
@@ -486,7 +643,7 @@ function Bridge:ApplyPeerRecords(sender, records)
                     end
                 end
 
-                if accept and AS.Transport and AS.Transport.CheckPrice then
+                if accept and not skipCheck and AS.Transport and AS.Transport.CheckPrice then
                     accept = AS.Transport:CheckPrice(dbKey, r.price, ts, sender)
                 end
 
@@ -559,7 +716,34 @@ function Bridge:ApplyPeerRecords(sender, records)
         else
             for k = 1, keepN do
                 local entry = merged[k]
-                if entry then saveScanOverride(entry.dbKey, entry.ts) end
+                if entry then saveScanOverride(entry.dbKey, entry.ts, true) end
+            end
+            pruneScanOverrides()
+        end
+        if batchMinTs and m and batchMinTs > math.max(m.lastLocalScanAt or 0, m.dbBaselineTs or 0) then
+            local prevSeq = (peerBurst and peerBurst.seq) or 0
+            if peerBurst and peerBurst.sender == sender then
+                peerBurst.applied = peerBurst.applied + applied
+                if batchMinTs < peerBurst.minTs then peerBurst.minTs = batchMinTs end
+                peerBurst.seq = prevSeq + 1
+            else
+                peerBurst = { sender = sender, applied = applied, minTs = batchMinTs, seq = prevSeq + 1 }
+            end
+            local mySeq = peerBurst.seq
+            local function finalizeBurst()
+                if not peerBurst or peerBurst.seq ~= mySeq then return end
+                local b = peerBurst
+                peerBurst = nil
+                local dbCount = Bridge:GetDBItemCount()
+                local threshold = math.max(2000, math.floor(dbCount * 0.5))
+                if b.applied >= threshold then
+                    updateBulkBaseline(b.minTs, false)
+                    if AS.Transport and AS.Transport.InvalidateDigest then AS.Transport:InvalidateDigest() end
+                    AS:Fire("STATS_UPDATED")
+                end
+            end
+            if C_Timer and C_Timer.After then
+                C_Timer.After(8.0, finalizeBurst)
             end
         end
         local oldIdx = 1
@@ -580,8 +764,16 @@ function Bridge:ApplyPeerRecords(sender, records)
     return applied
 end
 
-AS:On("PLAYER_LOGIN", function()
-    Bridge:Attach()
-end)
+local function ensureAttached()
+    if not Bridge.hooked then
+        Bridge:Attach()
+    elseif not Bridge.overridesHydrated then
+        hydrateOverrides()
+    end
+end
+
+AS:On("PLAYER_LOGIN", ensureAttached)
+AS:On("PLAYER_ENTERING_WORLD", ensureAttached)
+AS:On("AUCTION_HOUSE_SHOW", ensureAttached)
 
 AS:RegisterCallback("MARKET_READY", hydrateOverrides)

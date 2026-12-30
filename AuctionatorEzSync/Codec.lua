@@ -994,8 +994,14 @@ function Codec.PackBitstreamP4(records, tag, rid, encoding, maxLen, opts)
 
     local sorted = (opts and opts.alreadySorted) and records or normalizeAndSort(records)
     local plainRecs, grRecs, fallbackRecs = {}, {}, {}
+    local minTs, maxTs = 0, 0
     for i = 1, #sorted do
         local r = sorted[i]
+        local rm = r.min or 0
+        if rm > 0 then
+            if minTs == 0 or rm < minTs then minTs = rm end
+            if rm > maxTs then maxTs = rm end
+        end
         if r.keyKind == Codec.KEY_PLAIN and r.id <= P4_MAX_ID then
             plainRecs[#plainRecs + 1] = r
         elseif r.keyKind == Codec.KEY_SUFFIX and r.id <= P4_MAX_ID
@@ -1008,13 +1014,30 @@ function Codec.PackBitstreamP4(records, tag, rid, encoding, maxLen, opts)
     end
 
     local packets = {}
-    local pPkts = packP4Plain(plainRecs, tag, rid, encoding, maxLen)
-    for i = 1, #pPkts do packets[#packets + 1] = pPkts[i] end
-    local gPkts = packP4Gr(grRecs, tag, rid, encoding, maxLen)
-    for i = 1, #gPkts do packets[#packets + 1] = gPkts[i] end
+    local function appendPkts(list)
+        for i = 1, #list do packets[#packets + 1] = list[i] end
+    end
+    if minTs > 0 and maxTs > minTs and (maxTs - minTs) > 10 then
+        local cutoff = maxTs - 10
+        local plainFresh, plainOld, grFresh, grOld = {}, {}, {}, {}
+        for i = 1, #plainRecs do
+            local r = plainRecs[i]
+            if (r.min or 0) > cutoff then plainFresh[#plainFresh + 1] = r else plainOld[#plainOld + 1] = r end
+        end
+        for i = 1, #grRecs do
+            local r = grRecs[i]
+            if (r.min or 0) > cutoff then grFresh[#grFresh + 1] = r else grOld[#grOld + 1] = r end
+        end
+        if #plainFresh > 0 then appendPkts(packP4Plain(plainFresh, tag, rid, encoding, maxLen)) end
+        if #plainOld > 0 then appendPkts(packP4Plain(plainOld, tag, rid, encoding, maxLen)) end
+        if #grFresh > 0 then appendPkts(packP4Gr(grFresh, tag, rid, encoding, maxLen)) end
+        if #grOld > 0 then appendPkts(packP4Gr(grOld, tag, rid, encoding, maxLen)) end
+    else
+        appendPkts(packP4Plain(plainRecs, tag, rid, encoding, maxLen))
+        appendPkts(packP4Gr(grRecs, tag, rid, encoding, maxLen))
+    end
     if #fallbackRecs > 0 then
-        local fPkts = Codec.PackPackets(fallbackRecs, tag, rid, encoding, maxLen, { compact = true })
-        for i = 1, #fPkts do packets[#packets + 1] = fPkts[i] end
+        appendPkts(Codec.PackPackets(fallbackRecs, tag, rid, encoding, maxLen, { compact = true }))
     end
 
     local total = #sorted

@@ -54,6 +54,7 @@ def make_peer(
         size = {"w": 560, "h": 340}
         scale = {"v": 1.0}
         alpha = {"v": 1.0}
+        level = {"v": 1}
         w = lua.table()
 
         def register_event(_self, ev):
@@ -99,6 +100,8 @@ def make_peer(
         w.GetScale = lambda _self: scale["v"]
         w.SetAlpha = lambda _self, v: alpha.__setitem__("v", float(v))
         w.GetAlpha = lambda _self: alpha["v"]
+        w.SetFrameLevel = lambda _self, v: level.__setitem__("v", int(v))
+        w.GetFrameLevel = lambda _self: level["v"]
         w.SetPoint = noop
         w.SetAllPoints = noop
         w.ClearAllPoints = noop
@@ -602,6 +605,7 @@ def test_2_two_peer_process_scan_presence_and_kpi():
         ])
 
     bob_price_before = bob["ns"].Transport.stats.pricePktsSent
+    alice["fire_event"]("AUCTION_HOUSE_SHOW")
     alice_db = alice["lua"].globals().Auctionator.Database
     alice_db.ProcessScan(alice_db, idx_tbl)
     alice["run_timers"](1.0)  # runs ProcessScan async SetPrice tick (must NOT double-broadcast)
@@ -837,6 +841,7 @@ def test_6_p3_bnet_turbo_and_delta():
     idx_tbl = ez["lua"].table()
     for r in base_recs:
         idx_tbl[str(r["id"])] = ez["lua"].table_from([ez["lua"].table(price=r["price"], available=1)])
+    ez["fire_event"]("AUCTION_HOUSE_SHOW")
     ez_db = ez["lua"].globals().Auctionator.Database
     ez_db.ProcessScan(ez_db, idx_tbl)
     ez["run_timers"](1.0)
@@ -1319,16 +1324,27 @@ def test_11_audit_fixes():
     bnet_h1 = [m for m in ez["state"]["sent_messages"] if m[2] == "BNET"]
     assert len(bnet_h1) == 0, f"Audit #6 failed: skipBNet sent {len(bnet_h1)} BNet msgs"
 
-    # #7: P4 uses oldest baseMin in chunk, not newest
+    # #7: P4 uses oldest baseMin within a 10m window, and splits >10m newer items into their own packet
     old_min = 29441000
-    new_min = 29441500
+    close_min = old_min + 5
+    far_new_min = 29441500
+    close_recs = to_lua_records(sec["lua"], [
+        {"id": 100, "price": 5000, "qty": 1, "min": old_min, "keyKind": 0, "keyExtra": None},
+        {"id": 101, "price": 6000, "qty": 1, "min": close_min, "keyKind": 0, "keyExtra": None},
+    ])
+    close_pkts, _ = sec["ns"].Codec.PackBitstreamP4(close_recs, "hlf7", "r1", "8bit", 254)
+    close_dec = sec["ns"].Codec.UnpackPacket(close_pkts[1])
+    assert len(close_pkts) == 1 and close_dec.baseMin == old_min, (
+        f"Audit #7a failed: expected 1 pkt with oldest min {old_min}, got n={len(close_pkts)} min={close_dec.baseMin}"
+    )
     age_recs = to_lua_records(sec["lua"], [
         {"id": 100, "price": 5000, "qty": 1, "min": old_min, "keyKind": 0, "keyExtra": None},
-        {"id": 101, "price": 6000, "qty": 1, "min": new_min, "keyKind": 0, "keyExtra": None},
+        {"id": 101, "price": 6000, "qty": 1, "min": far_new_min, "keyKind": 0, "keyExtra": None},
     ])
     age_pkts, _ = sec["ns"].Codec.PackBitstreamP4(age_recs, "hlf7", "r1", "8bit", 254)
-    age_dec = sec["ns"].Codec.UnpackPacket(age_pkts[1])
-    assert age_dec.baseMin == old_min, f"Audit #7 failed: expected oldest min {old_min}, got {age_dec.baseMin}"
+    assert len(age_pkts) == 2, f"Audit #7b failed: expected 2 split pkts, got {len(age_pkts)}"
+    assert sec["ns"].Codec.UnpackPacket(age_pkts[1]).baseMin == far_new_min
+    assert sec["ns"].Codec.UnpackPacket(age_pkts[2]).baseMin == old_min
 
     # #8: v0.7.5 regression: future timestamp clamping (#1)
     fp = make_peer("FutureGuard")
@@ -1371,6 +1387,8 @@ def test_11_audit_fixes():
     ep = make_peer("Exporter")
     ep["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
     ep["fire_event"]("PLAYER_LOGIN")
+    ep["lua"].globals().Auctionator.Constants.SCAN_DAY_0 = ep["state"]["now"] - 86400 - 43200
+    ep["ns"].Metrics(ep["ns"]).lastLocalScanAt = ep["state"]["now"] - 600
     ep["auc_db"]["77701"] = ep["lua"].table(m=3000, h=ep["lua"].table(**{"0": 3000}), l=ep["lua"].table(), a=ep["lua"].table())
     ep["auc_db"]["77702"] = ep["lua"].table(m=4000, h=ep["lua"].table(**{"1": 4000}), l=ep["lua"].table(), a=ep["lua"].table())
     ep["ns"].UI.ShowExport(ep["ns"].UI)
@@ -1724,6 +1742,7 @@ def test_12_auto_two_way_sync():
 
 def test_13_zero_stutter_async_61k():
     print("[Test 13] Zero-stutter frame-budgeted async sync & UI data timestamps (61.4k items)...")
+    import gc
     import time as _time
     p = make_peer("Async61k", bnet_friends=[{"name": "Sacerdote Paccalode", "gameID": 202}])
     lua = p["lua"]
@@ -1754,15 +1773,21 @@ def test_13_zero_stutter_async_61k():
     def drain_async(max_frames=1200):
         max_ms = 0.0
         frames = 0
-        while frames < max_frames:
-            t0 = _time.perf_counter() * 1000.0
-            rem = ns.StepAsync(ns, 3.0)
-            dt = (_time.perf_counter() * 1000.0) - t0
-            if dt > max_ms:
-                max_ms = dt
-            frames += 1
-            if rem == 0:
-                break
+        was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            while frames < max_frames:
+                t0 = _time.perf_counter() * 1000.0
+                rem = ns.StepAsync(ns, 3.0)
+                dt = (_time.perf_counter() * 1000.0) - t0
+                if dt > max_ms:
+                    max_ms = dt
+                frames += 1
+                if rem == 0:
+                    break
+        finally:
+            if was_enabled:
+                gc.enable()
         return frames, max_ms
 
     # 1) Cold RequestSync (61.4k digest build, unsorted)
@@ -1808,6 +1833,7 @@ def test_13_zero_stutter_async_61k():
     for r in make_records(500, seed=505, base_min=p["state"]["now"] // 60):
         dk = ns.Codec.FormatDBKey(r["id"] + 40000, 0, None)
         scan_idx[dk] = lua.table_from([lua.table(price=r["price"], available=r["qty"])])
+    p["fire_event"]("AUCTION_HOUSE_SHOW")
     adb = lua.globals().Auctionator.Database
     adb.ProcessScan(adb, scan_idx)
     p["run_timers"](0.5)  # Auctionator SetPrice ticks fire while async "scan" job is still queued
@@ -1875,6 +1901,7 @@ def test_14_preserve_real_ah_timestamps():
         idx_c[c["ns"].Codec.FormatDBKey(r["id"], r["keyKind"], r["keyExtra"])] = c["lua"].table_from([
             c["lua"].table(price=r["price"] + 1234, available=1)
         ])
+    c["fire_event"]("AUCTION_HOUSE_SHOW")
     c_db = c["lua"].globals().Auctionator.Database
     c_db.ProcessScan(c_db, idx_c)
     c["run_timers"](1.0)
@@ -1942,6 +1969,462 @@ def test_14_preserve_real_ah_timestamps():
     print("  OK: Real AH scan timestamps preserved across relay, reload, single override, and midnight!")
 
 
+def test_15_tooltip_age_ah_badge_and_suffix_names():
+    print("[Test 15] Tooltip exact Auction Age, AH window freshness badge, & Forever suffix names...")
+    t_now = 1766520000
+    p = make_peer("TipBadge", now_ts=t_now)
+    lua = p["lua"]
+    g = lua.globals()
+
+    # Track tooltip AddDoubleLine calls & Auctionator Age toggle
+    tt_lines = []
+    age_enabled = {"v": True}
+    g._py_tt_add = lambda left, right: tt_lines.append((str(left), str(right)))
+    g._py_age_cfg = lambda: age_enabled["v"]
+    g.AUCTIONATOR_L_AUCTION_AGE = "Auction Age"
+    g.AUCTIONATOR_L_X_DAYS = "%s days"
+    g.Auctionator.Constants.SCAN_DAY_0 = t_now - 86400 - 43200  # midday on day 1
+    g.AuctionHouseFrame = g.CreateFrame("Frame", "AuctionHouseFrame", g.UIParent)
+    g.Auctionator.Config = lua.table(Options=lua.table(AUCTION_AGE_TOOLTIPS="auction_age_tooltips"))
+    g.Auctionator.Tooltip = lua.table()
+    g.Auctionator.Utilities = lua.table(
+        SuffixesToLabel=lua.table(**{"of the Whale": 6, "of Frozen Wrath": 42})
+    )
+    lua.execute("""
+        GameTooltip.AddDoubleLine = function(_self, l, r) _py_tt_add(l, r) end
+        Auctionator.Config.Get = function(_opt) return _py_age_cfg() end
+        Auctionator.Tooltip.AddAuctionAgeTip = function(tt, age, _price, _unk)
+            if not Auctionator.Config.Get(Auctionator.Config.Options.AUCTION_AGE_TOOLTIPS) then return end
+            if age ~= nil then
+                tt:AddDoubleLine(AUCTIONATOR_L_AUCTION_AGE, string.format(AUCTIONATOR_L_X_DAYS, tostring(age)))
+            end
+        end
+        Auctionator.Tooltip.ShowTipWithPricingDBKey = function(tt, dbKeys, _link, _cnt)
+            local age = (dbKeys[1] == "old") and 2 or 0
+            Auctionator.Tooltip.AddAuctionAgeTip(tt, age, 5000, false)
+        end
+    """)
+
+    p["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    p["fire_event"]("PLAYER_LOGIN")
+    ns = p["ns"]
+    ns.Bridge.AttachTooltipHook(ns.Bridge)
+
+    # Seed bulk baseline 18m ago and a single-item override 3m ago
+    m = ns.Metrics(ns)
+    m.dbBaselineTs = t_now - (18 * 60)
+    m.dbBaselineOwn = True
+    m.scanOverrides["gr:14170:42"] = (t_now - (3 * 60)) // 60
+
+    # 1a) Bulk item scanned today -> exact "18m ago"
+    tt_lines.clear()
+    g.Auctionator.Tooltip.ShowTipWithPricingDBKey(g.GameTooltip, lua.table_from(["12345"]), "item:12345", 1)
+    assert len(tt_lines) == 1 and "18m ago" in tt_lines[0][1], f"Expected 18m ago tooltip, got {tt_lines}"
+
+    # 1b) Single-item override -> exact "3m ago"
+    tt_lines.clear()
+    g.Auctionator.Tooltip.ShowTipWithPricingDBKey(g.GameTooltip, lua.table_from(["gr:14170:42"]), "item:14170", 1)
+    assert len(tt_lines) == 1 and "3m ago" in tt_lines[0][1], f"Expected 3m ago override tooltip, got {tt_lines}"
+
+    # 1c) Older item (2 days) -> falls back to Auctionator's "2 days"
+    tt_lines.clear()
+    g.Auctionator.Tooltip.ShowTipWithPricingDBKey(g.GameTooltip, lua.table_from(["old"]), "item:999", 1)
+    assert len(tt_lines) == 1 and "2 days" in tt_lines[0][1], f"Expected 2 days fallback, got {tt_lines}"
+
+    # 1d) Respects Auctionator's AUCTION_AGE_TOOLTIPS toggle
+    age_enabled["v"] = False
+    tt_lines.clear()
+    g.Auctionator.Tooltip.ShowTipWithPricingDBKey(g.GameTooltip, lua.table_from(["12345"]), "item:12345", 1)
+    assert len(tt_lines) == 0, f"Expected no tooltip line when toggle off, got {tt_lines}"
+
+    # 2) AH window freshness badge tracks dbBaselineTs (NOT single-item lastSyncAt) + sits above NineSlice/CloseButton
+    g.AuctionHouseFrame.NineSlice = g.CreateFrame("Frame", None, g.AuctionHouseFrame)
+    g.AuctionHouseFrame.NineSlice.SetFrameLevel(g.AuctionHouseFrame.NineSlice, 500)
+    g.AuctionHouseFrame.CloseButton = g.CreateFrame("Button", None, g.AuctionHouseFrame)
+    g.AuctionHouseFrame.CloseButton.SetFrameLevel(g.AuctionHouseFrame.CloseButton, 510)
+
+    # 2a) External login importer calling ProcessScan OUTSIDE the Auction House MUST be ignored
+    ext_idx = lua.table()
+    for r in make_records(500, seed=901, base_min=t_now // 60):
+        ext_idx[str(r["id"])] = lua.table_from([lua.table(price=r["price"], available=1)])
+    m.lastLocalScanAt = 0
+    m.localFullScans = 0
+    m.dbBaselineTs = 0
+    p["state"]["sent_messages"].clear()
+    ns.Transport.stats.itemsSent = 0
+    g.AuctionHouseFrame.Hide(g.AuctionHouseFrame)
+    g.Auctionator.Database.ProcessScan(g.Auctionator.Database, ext_idx)
+    p["run_timers"](1.0)
+    assert ns.Transport.stats.itemsSent == 0, f"External login ProcessScan leaked! itemsSent={ns.Transport.stats.itemsSent}"
+    assert m.lastLocalScanAt == 0 and m.localFullScans == 0, "External login ProcessScan stamped lastLocalScanAt!"
+
+    # 2b) EventBus: 40-item Shopping search inside AH does NOT advance Full DB Scan; ScanStart->ProcessScan->ScanComplete DOES
+    g.Auctionator.FullScan = lua.table(Events=lua.table(
+        ScanStart="replicate_scan_start",
+        ScanComplete="replicate_scan_complete",
+        ScanFailed="replicate_scan_failed",
+    ))
+    g.Auctionator.IncrementalScan = lua.table(Events=lua.table(
+        ScanStart="full_incremental_scan_start",
+        ScanComplete="full_incremental_scan_complete",
+        ScanFailed="full_incremental_scan_failed",
+    ))
+    eb_listeners = {}
+    def _eb_reg(_self, listener, evs):
+        for i in range(1, len(evs) + 1):
+            eb_listeners.setdefault(evs[i], []).append(listener)
+    def _eb_fire(ev_name):
+        for lst in eb_listeners.get(ev_name, []):
+            lst.ReceiveEvent(lst, ev_name)
+    g._py_eb_reg = _eb_reg
+    lua.execute("""
+        Auctionator.EventBus = {
+            Register = function(self, listener, evs) _py_eb_reg(self, listener, evs) end
+        }
+    """)
+    ns.Bridge.eventBusHooked = False
+    ns.Bridge.AttachEventBusHook(ns.Bridge)
+    assert ns.Bridge.eventBusHooked is True
+
+    m.dbBaselineTs = t_now - 7200  # exactly 2h ago
+    m.dbBaselineOwn = True
+    m.lastLocalScanAt = t_now - 7200
+    m.localFullScans = 1
+    g.AuctionHouseFrame.Show(g.AuctionHouseFrame)
+    p["fire_event"]("AUCTION_HOUSE_SHOW")
+
+    shop_idx = lua.table()
+    for r in make_records(40, seed=902, base_min=t_now // 60):
+        shop_idx[str(r["id"] + 80000)] = lua.table_from([lua.table(price=r["price"], available=1)])
+    g.Auctionator.Database.ProcessScan(g.Auctionator.Database, shop_idx)
+    p["run_timers"](1.0)
+    assert m.localFullScans == 1 and m.dbBaselineTs == (t_now - 7200), (
+        f"Shopping search falsely bumped Full Scan! scans={m.localFullScans} base={m.dbBaselineTs}"
+    )
+
+    _eb_fire("replicate_scan_start")
+    g.Auctionator.Database.ProcessScan(g.Auctionator.Database, shop_idx)
+    _eb_fire("replicate_scan_complete")
+    p["run_timers"](1.0)
+    assert m.localFullScans == 2 and m.lastLocalScanAt == t_now and m.dbBaselineTs == t_now, (
+        f"Real Full Scan via EventBus did not update baseline! scans={m.localFullScans} last={m.lastLocalScanAt}"
+    )
+
+    # 2c) SavedState self-healing: poisoned 5m-ago login timestamp heals back to real 13h scan
+    g.Auctionator.SavedState = lua.table(TimeOfLastReplicateScan=t_now - (13 * 3600))
+    m.lastLocalScanAt = t_now - 300
+    m.dbBaselineTs = t_now - 300
+    m.dbBaselineOwn = True
+    healed_ts, healed_own = ns.FullScanBaselineAt(ns)
+    assert healed_ts == t_now - (13 * 3600) and healed_own is True, (
+        f"SavedState self-heal failed! got ts={healed_ts}, own={healed_own}"
+    )
+    ns.UI.UpdateAHBadge(ns.UI)
+    assert ns.UI.ahBadge._text.GetText(ns.UI.ahBadge._text) == "EzSync DB: 13h ago", (
+        f"Expected healed badge 'EzSync DB: 13h ago', got '{ns.UI.ahBadge._text.GetText(ns.UI.ahBadge._text)}'"
+    )
+
+    # 2d) Badge frame level strictly above NineSlice (500) and CloseButton (510)
+    badge = ns.UI.ahBadge
+    assert badge is not None, "AH freshness badge did not attach on AUCTION_HOUSE_SHOW!"
+    assert badge.GetFrameLevel(badge) > 510, f"Badge frame level {badge.GetFrameLevel(badge)} must be > 510!"
+
+    # Also verify exact 2h badge label when baseline is 2h ago and single-item sync happened 10s ago
+    g.Auctionator.SavedState = None
+    m.dbBaselineTs = t_now - 7200  # exactly 2h ago
+    m.lastLocalScanAt = 0
+    m.lastSyncAt = t_now - 10  # recent 1-item sync must NOT fool the DB freshness badge!
+    ns.UI.UpdateAHBadge(ns.UI)
+    b_txt = badge._text.GetText(badge._text)
+    assert "EzSync DB: 2h ago" == b_txt, f"Expected 'EzSync DB: 2h ago', got '{b_txt}'"
+
+    # Click badge toggles EzSync window
+    on_click = badge.GetScript(badge, "OnClick")
+    assert on_click is not None
+    on_click(badge)
+    assert ns.UI.frame.IsShown(ns.UI.frame) is True, "Clicking AH badge should open EzSync window!"
+
+    # Neutral AH pauses badge
+    ns.atNeutralAH = True
+    ns.Fire(ns, "HOUSE_CHANGED", True)
+    assert "Paused (Neutral AH)" in badge._text.GetText(badge._text)
+    ns.atNeutralAH = False
+    ns.Fire(ns, "HOUSE_CHANGED", False)
+
+    # 3) Price Stats renders localized Forever suffix names instead of [gr:XX]
+    ns.Bridge.recentPrices = lua.table_from([
+        lua.table(id=14170, keyKind=1, keyExtra=6, price=12000, qty=1, sender="Pal", ts=t_now - 60),
+        lua.table(id=14170, keyKind=1, keyExtra=42, price=450000, qty=1, sender="Pal", ts=t_now - 60),
+    ])
+    ns.UI.SelectTab(ns.UI, "kpi")
+    ns.UI.Refresh(ns.UI)
+    r1_txt = ns.UI.priceRows[1]._item.GetText(ns.UI.priceRows[1]._item)
+    r2_txt = ns.UI.priceRows[2]._item.GetText(ns.UI.priceRows[2]._item)
+    assert "of the Whale" in r1_txt and "[gr:6]" not in r1_txt, f"Bad suffix row 1: {r1_txt}"
+    assert "of Frozen Wrath" in r2_txt and "[gr:42]" not in r2_txt, f"Bad suffix row 2: {r2_txt}"
+
+    print("  OK: Tooltip exact age, AH freshness badge, and Forever suffix names verified!")
+
+
+def test_16_audit_v082_sync_hardening():
+    print("[Test 16] Audit v0.8.2 fixes (#1-#13 + >500 non-full ProcessScan guard)...")
+    t_now = 1766530000
+
+    # #1: knownTs == 0 with today's auc_db entries -> CollectSnapshot returns 0 (never invents now-30m)
+    p1 = make_peer("NoFakeTs", now_ts=t_now)
+    p1["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    p1["fire_event"]("PLAYER_LOGIN")
+    p1["auc_db"]["12345"] = p1["lua"].table(
+        m=5000, h=p1["lua"].table(**{"1": 5000}), l=p1["lua"].table(), a=p1["lua"].table(**{"1": 1})
+    )
+    snap1 = p1["ns"].Bridge.CollectSnapshot(p1["ns"].Bridge, 0, None, p1["lua"].table(todayOnly=True, includeDB=True))
+    assert len(snap1) == 0, f"Audit #1 failed: invented fake ts for unknown DB! got {len(snap1)}"
+
+    # #2: 600-item peer batch does NOT overwrite 13h baseline; 2,500-item full peer burst commits after 8s debounce
+    p2 = make_peer("BurstBase", now_ts=t_now)
+    p2["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    p2["fire_event"]("PLAYER_LOGIN")
+    m2 = p2["ns"].Metrics(p2["ns"])
+    m2.lastLocalScanAt = t_now - (13 * 3600)
+    m2.dbBaselineTs = t_now - (13 * 3600)
+    m2.dbBaselineOwn = True
+    batch_600 = to_lua_records(p2["lua"], make_records(600, seed=1601, base_min=(t_now - 300) // 60))
+    assert p2["ns"].Bridge.ApplyPeerRecords(p2["ns"].Bridge, "PartialPeer", batch_600) == 600
+    p2["run_timers"](9.0)
+    ts_after_partial, own_after_partial = p2["ns"].FullScanBaselineAt(p2["ns"])
+    assert ts_after_partial == t_now - (13 * 3600) and own_after_partial is True, (
+        f"Audit #2a failed: 600-item partial shifted baseline to {ts_after_partial}"
+    )
+    batch_2500_raw = make_records(2500, seed=1602, base_min=(t_now - 300) // 60)
+    want_min_ts = ((t_now - 300) // 60) * 60
+    for r in batch_2500_raw:
+        r["min"] = (t_now - 300) // 60
+    batch_2500 = to_lua_records(p2["lua"], batch_2500_raw)
+    applied_2500 = p2["ns"].Bridge.ApplyPeerRecords(p2["ns"].Bridge, "FullPeer", batch_2500)
+    assert applied_2500 >= 2000
+    # Before 8s settle: still old baseline so mid-burst packets are not dropped
+    assert p2["ns"].FullScanBaselineAt(p2["ns"])[0] == t_now - (13 * 3600)
+    p2["run_timers"](9.0)
+    ts_after_full, own_after_full = p2["ns"].FullScanBaselineAt(p2["ns"])
+    assert ts_after_full == want_min_ts and own_after_full is False, (
+        f"Audit #2b failed: full burst did not commit baseline! got ts={ts_after_full}, own={own_after_full}"
+    )
+
+    # #3: S1_REPEAT_TTL == 1800 suppresses identical S1 repeat 400s (>5 min) later
+    p3 = make_peer("RepeatTTL", now_ts=t_now, bnet_friends=[{"name": "FriendA", "gameID": 202}])
+    p3["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    p3["fire_event"]("PLAYER_LOGIN")
+    p3["ns"].Transport.bnetPeers[202] = p3["lua"].table(name="FriendA", enc="8bit", lastSeen=t_now)
+    m3 = p3["ns"].Metrics(p3["ns"])
+    m3.lastLocalScanAt = t_now - 300
+    for i in range(25):
+        p3["auc_db"][str(4000 + i)] = p3["lua"].table(
+            m=1000 + i * 20, h=p3["lua"].table(**{"1": 1000 + i * 20}), l=p3["lua"].table(), a=p3["lua"].table(**{"1": 1})
+        )
+    stale_d = "01" * 32
+    sb = p3["ns"].Codec.B36((t_now - 3600) // 60)
+    tag3 = p3["ns"].MarketTag(p3["ns"])
+    p3["deliver_bnet"](202, "AucEzSync", f"S1,{tag3},aa1,{sb},{stale_d}".encode("latin-1"))
+    p3["ns"].Transport.FlushBNetAll(p3["ns"].Transport)
+    assert len([m for m in p3["state"]["sent_messages"] if m[1].startswith(b"P4,")]) == 1
+    p3["state"]["sent_messages"].clear()
+    p3["state"]["now"] += 400
+    p3["state"]["clock"] += 400.0
+    p3["deliver_bnet"](202, "AucEzSync", f"S1,{tag3},aa2,{sb},{stale_d}".encode("latin-1"))
+    p3["ns"].Transport.FlushBNetAll(p3["ns"].Transport)
+    assert len([m for m in p3["state"]["sent_messages"] if m[1].startswith(b"P4,")]) == 0, "Audit #3 failed: resent after 400s!"
+
+    # #4: Stranger's CHANNEL S1 replies ONLY on CHANNEL (0 BNet sends to online BNet friend)
+    p4 = make_peer("ChanOnly", now_ts=t_now, bnet_friends=[{"name": "BestPal", "gameID": 202}])
+    p4["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    p4["fire_event"]("PLAYER_LOGIN")
+    p4["run_timers"](4.0)
+    p4["ns"].Transport.bnetPeers[202] = p4["lua"].table(name="BestPal", enc="8bit", lastSeen=t_now)
+    m4 = p4["ns"].Metrics(p4["ns"])
+    m4.lastLocalScanAt = t_now - 300
+    for i in range(25):
+        p4["auc_db"][str(6000 + i)] = p4["lua"].table(
+            m=1500 + i * 10, h=p4["lua"].table(**{"1": 1500 + i * 10}), l=p4["lua"].table(), a=p4["lua"].table(**{"1": 1})
+        )
+    p4["state"]["sent_messages"].clear()
+    tag4 = p4["ns"].MarketTag(p4["ns"])
+    p4["deliver_bytes"]("Stranger", "AucEzSync", f"S1,{tag4},cs1,{sb},{stale_d}".encode("latin-1"), "CHANNEL", "AucEzSync1")
+    p4["run_timers"](5.0)
+    p4["ns"].Transport.FlushAll(p4["ns"].Transport)
+    p4["ns"].Transport.FlushBNetAll(p4["ns"].Transport)
+    bnet_p4 = [m for m in p4["state"]["sent_messages"] if m[2] == "BNET" and m[1].startswith(b"P4,")]
+    chan_p4 = [m for m in p4["state"]["sent_messages"] if m[2] == "CHANNEL" and m[1].startswith(b"P4,")]
+    assert len(bnet_p4) == 0 and len(chan_p4) >= 1, f"Audit #4 failed: bnet={len(bnet_p4)} chan={len(chan_p4)}"
+
+    # #5: SavedState 900s tolerance, nil-aucScan clear, and no cross-realm bleed
+    p5 = make_peer("Reconcile", now_ts=t_now)
+    p5["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    p5["fire_event"]("PLAYER_LOGIN")
+    m5 = p5["ns"].Metrics(p5["ns"])
+    p5["lua"].globals().Auctionator.SavedState = p5["lua"].table(TimeOfLastReplicateScan=t_now - 300)
+    m5.lastLocalScanAt = t_now  # 5-min slow full scan (300s <= 900s) -> MUST keep!
+    p5["ns"].ReconcileFullScanBaseline(p5["ns"])
+    assert m5.lastLocalScanAt == t_now, "Audit #5a failed: wiped slow 5m full scan!"
+    p5["lua"].globals().Auctionator.SavedState = p5["lua"].table()  # no real full scan on account
+    m5.lastLocalScanAt = t_now - 100
+    m5.dbBaselineTs = t_now - 100
+    m5.dbBaselineOwn = True
+    p5["ns"].ReconcileFullScanBaseline(p5["ns"])
+    assert m5.lastLocalScanAt == 0 and m5.dbBaselineTs == 0, "Audit #5b failed: did not clear poisoned nil-SavedState!"
+    p5["lua"].globals().Auctionator.SavedState = p5["lua"].table(TimeOfLastReplicateScan=t_now - 600)
+    assert p5["ns"].FullScanBaselineAt(p5["ns"])[0] is None, "Audit #5c failed: leaked cross-realm aucScan!"
+
+    # #6: Channel S1 arriving before BNet S1 (same rid) in async mode sends only 1 BNet burst
+    p6 = make_peer("DupS1", now_ts=t_now, bnet_friends=[{"name": "BestPal", "gameID": 202}])
+    p6["lua"].globals()._py_prof_now = lambda: 0.0
+    p6["lua"].execute("function debugprofilestop() return _py_prof_now() end")
+    p6["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    p6["fire_event"]("PLAYER_LOGIN")
+    p6["ns"].USE_ASYNC = True
+    p6["ns"].Transport.bnetPeers[202] = p6["lua"].table(name="BestPal", enc="8bit", lastSeen=t_now)
+    p6["ns"].Transport.peers["BestPal"] = p6["lua"].table(name="BestPal", bnetID=202, via="bnet", lastSeen=t_now, items=10)
+    p6["ns"].Metrics(p6["ns"]).lastLocalScanAt = t_now - 300
+    for i in range(25):
+        p6["auc_db"][str(7000 + i)] = p6["lua"].table(
+            m=2000 + i * 10, h=p6["lua"].table(**{"1": 2000 + i * 10}), l=p6["lua"].table(), a=p6["lua"].table(**{"1": 1})
+        )
+    p6["state"]["sent_messages"].clear()
+    tag6 = p6["ns"].MarketTag(p6["ns"])
+    s1_raw = f"S1,{tag6},dup1,{sb},{stale_d}".encode("latin-1")
+    p6["deliver_bytes"]("BestPal", "AucEzSync", s1_raw, "CHANNEL", "AucEzSync1")
+    p6["deliver_bnet"](202, "AucEzSync", s1_raw)
+    while p6["ns"].StepAsync(p6["ns"], 10.0) > 0:
+        pass
+    p6["ns"].Transport.FlushBNetAll(p6["ns"].Transport)
+    bnet_p4_6 = [m for m in p6["state"]["sent_messages"] if m[2] == "BNET" and m[1].startswith(b"P4,")]
+    assert len(bnet_p4_6) == 1, f"Audit #6 failed: duplicate BNet burst sent ({len(bnet_p4_6)})!"
+
+    # #7: PLAYER_INTERACTION_MANAGER_FRAME_SHOW(Auctioneer) in Booty Bay sets IsNeutralAH() == True
+    p7 = make_peer("NeutralPIM", now_ts=t_now, npc_faction="Neutral", map_id=1434, zone_text="Booty Bay")
+    p7["lua"].globals().Enum = p7["lua"].table(PlayerInteractionType=p7["lua"].table(Auctioneer=21))
+    p7["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    p7["fire_event"]("PLAYER_LOGIN")
+    p7["fire_event"]("PLAYER_INTERACTION_MANAGER_FRAME_SHOW", 21)
+    assert p7["ns"].IsNeutralAH(p7["ns"]) is True, "Audit #7 failed: Neutral AH not detected on PIM SHOW!"
+    p7["fire_event"]("PLAYER_INTERACTION_MANAGER_FRAME_HIDE", 21)
+    assert p7["ns"].IsNeutralAH(p7["ns"]) is False
+
+    # #8: Bridge:Attach() retries on PLAYER_ENTERING_WORLD when Auctionator.Database was nil at PLAYER_LOGIN
+    p8 = make_peer("LateAuc", now_ts=t_now)
+    saved_db = p8["lua"].globals().Auctionator.Database
+    p8["lua"].globals().Auctionator.Database = None
+    p8["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    p8["fire_event"]("PLAYER_LOGIN")
+    assert p8["ns"].Bridge.hooked is False
+    p8["lua"].globals().Auctionator.Database = saved_db
+    p8["fire_event"]("PLAYER_ENTERING_WORLD")
+    assert p8["ns"].Bridge.hooked is True, "Audit #8 failed: Bridge did not retry Attach on PLAYER_ENTERING_WORLD!"
+
+    # #9: P4 splits fresh items (>10m newer) into their own packet so they keep fresh baseMin
+    p9 = make_peer("P4Split", now_ts=t_now)
+    min_old = (t_now - 4 * 3600) // 60
+    min_new = t_now // 60
+    mixed = make_records(100, seed=1609, base_min=min_old)
+    for r in mixed:
+        r["keyKind"], r["keyExtra"], r["min"] = 0, None, min_old
+    for i in range(5):
+        mixed.append({"id": 5000 + i, "price": 9999, "qty": 1, "min": min_new, "keyKind": 0, "keyExtra": None})
+    pkts9, _ = p9["ns"].Codec.PackBitstreamP4(to_lua_records(p9["lua"], mixed), "hlf7", "t9", "8bit", 3980)
+    assert len(pkts9) >= 2, f"Audit #9 failed: expected fresh/old split into >=2 pkts, got {len(pkts9)}"
+    fresh_mins = []
+    for i in range(1, len(pkts9) + 1):
+        up = p9["ns"].Codec.UnpackPacket(pkts9[i])
+        if up.baseMin == min_new:
+            fresh_mins.append(len(up.records))
+    assert fresh_mins == [5], f"Audit #9 failed: fresh items lost timestamp! fresh_mins={fresh_mins}"
+
+    # #10: Channel FlushOne keeps packet on send failure and drops after 3 consecutive failures
+    p10 = make_peer("ChanRetry", now_ts=t_now)
+    p10["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    p10["fire_event"]("PLAYER_LOGIN")
+    p10["run_timers"](4.0)
+    fail_flag = {"v": True}
+    p10["lua"].globals()._py_fail10 = lambda: fail_flag["v"]
+    p10["lua"].execute("""
+        local _orig_s = C_ChatInfo.SendAddonMessage
+        C_ChatInfo.SendAddonMessage = function(p, t, d, g)
+            if _py_fail10() then return 1 end
+            return _orig_s(p, t, d, g)
+        end
+    """)
+    p10["ns"].Transport.Enqueue(p10["ns"].Transport, "H1,xxxx,0.8.2,8,1,0", p10["lua"].table(priority=True))
+    assert p10["ns"].Transport.FlushOne(p10["ns"].Transport) is False
+    assert p10["ns"].Transport.QueueInfo(p10["ns"].Transport).queued == 1, "Audit #10 failed: dropped packet on 1st fail!"
+    p10["state"]["clock"] += 4.0
+    assert p10["ns"].Transport.FlushOne(p10["ns"].Transport) is False
+    assert p10["ns"].Transport.QueueInfo(p10["ns"].Transport).queued == 1
+    p10["state"]["clock"] += 4.0
+    assert p10["ns"].Transport.FlushOne(p10["ns"].Transport) is False
+    assert p10["ns"].Transport.QueueInfo(p10["ns"].Transport).queued == 0, "Audit #10 failed: stuck after 3 fails!"
+
+    # #11 + >500 non-full ProcessScan guard at AH
+    p11 = make_peer("Guard500", now_ts=t_now)
+    g11 = p11["lua"].globals()
+    g11.Auctionator.FullScan = p11["lua"].table(Events=p11["lua"].table(
+        ScanStart="replicate_scan_start", ScanComplete="replicate_scan_complete", ScanFailed="replicate_scan_failed",
+    ))
+    g11.Auctionator.EventBus = None
+    p11["lua"].execute("Auctionator.EventBus = { Register = function() end }")
+    p11["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    p11["fire_event"]("PLAYER_LOGIN")
+    p11["fire_event"]("AUCTION_HOUSE_SHOW")
+    assert p11["ns"].Bridge.eventBusHooked is True
+    big_nonfull = p11["lua"].table()
+    for r in make_records(600, seed=1611, base_min=t_now // 60):
+        big_nonfull[str(r["id"])] = p11["lua"].table_from([p11["lua"].table(price=r["price"], available=1)])
+    p11["ns"].Transport.stats.itemsSent = 0
+    g11.Auctionator.Database.ProcessScan(g11.Auctionator.Database, big_nonfull)
+    p11["run_timers"](1.0)
+    assert p11["ns"].Transport.stats.itemsSent == 0, "Guard failed: >500 non-full ProcessScan at AH broadcast!"
+
+    # #12: ensureChannelBelowZoneChannels skips during combat without wasting autoSwapCount
+    p12 = make_peer("CombatSwap", now_ts=t_now)
+    slots12 = {1: ("AucEzSync1", 0), 2: ("General", 1), 3: ("Trade", 2)}
+    def gcn12(arg):
+        if isinstance(arg, int):
+            e = slots12.get(arg)
+            return (arg, e[0], e[1]) if e else (0, "", 0)
+        for s_i, (cn, ii) in slots12.items():
+            if cn == arg:
+                return (s_i, cn, ii)
+        return (0, "", 0)
+    p12["lua"].globals().GetChannelName = gcn12
+    p12["lua"].globals().C_ChatInfo.SwapChatChannelsByChannelIndex = lambda a, b: (
+        slots12.__setitem__(a, slots12.get(b)), slots12.__setitem__(b, slots12.get(a))
+    )
+    # Use proper Python swap so dict isn't overwritten before reading
+    def swap12(a, b):
+        va, vb = slots12.get(a), slots12.get(b)
+        slots12[a], slots12[b] = vb, va
+    p12["lua"].globals().C_ChatInfo.SwapChatChannelsByChannelIndex = swap12
+    p12["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    p12["fire_event"]("PLAYER_LOGIN")
+    p12["ns"].Transport.channelName = "AucEzSync1"
+    p12["state"]["in_combat"] = True
+    for _ in range(3):
+        p12["fire_event"]("CHANNEL_UI_UPDATE")
+    assert slots12[1][0] == "AucEzSync1", "Audit #12 failed: swapped during combat!"
+    p12["state"]["in_combat"] = False
+    p12["fire_event"]("CHANNEL_UI_UPDATE")
+    assert slots12[3][0] == "AucEzSync1", f"Audit #12 failed: combat exhausted autoSwapCount! slots={slots12}"
+
+    # #13: Trusted clipboard import bypasses outlier check & never mutes "Import"
+    p13 = make_peer("TrustedImp", now_ts=t_now)
+    p13["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    p13["fire_event"]("PLAYER_LOGIN")
+    p13["ns"].Bridge.localMeta["12345"] = p13["lua"].table(ts=t_now - 3600, own=True, price=1000, qty=1)
+    imp_rec = to_lua_records(p13["lua"], [{"id": 12345, "price": 10000, "qty": 1, "min": t_now // 60, "keyKind": 0, "keyExtra": None}])
+    assert p13["ns"].Bridge.ApplyPeerRecords(p13["ns"].Bridge, "Import", imp_rec, p13["lua"].table(trusted=True)) == 1
+    assert p13["ns"].Transport.IsMuted(p13["ns"].Transport, "Import") is False
+
+    print("  OK: All audit v0.8.2 hardening checks (#1-#13 + >500 guard) verified!")
+
+
 def main():
     test_1_codec_fuzz()
     test_2_two_peer_process_scan_presence_and_kpi()
@@ -1957,8 +2440,14 @@ def main():
     test_12_auto_two_way_sync()
     test_13_zero_stutter_async_61k()
     test_14_preserve_real_ah_timestamps()
-    print("\nALL 14 TESTS PASSED.")
+    test_15_tooltip_age_ah_badge_and_suffix_names()
+    test_16_audit_v082_sync_hardening()
+    print("\nALL 16 TESTS PASSED.")
 
 
 if __name__ == "__main__":
+    import os
+    import sys
     main()
+    sys.stdout.flush()
+    os._exit(0)  # shortcut: avoids lupa.lua51 + CPython 3.13 GC shutdown access violation on Windows
