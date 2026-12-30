@@ -170,6 +170,7 @@ local function newMetricsBucket()
         lastSyncAt = 0,
         dbBaselineTs = 0,     -- true AH scan timestamp of bulk Auctionator.Database.db entries
         dbBaselineOwn = false,-- true if dbBaselineTs came from our own local full scan
+        dbBaselineItems = 0,  -- unique item count from the full scan at dbBaselineTs
         scanOverrides = {},   -- bounded dbKey -> scanMin for items newer than dbBaselineTs
         lastScan = nil,       -- { ts, items, packets, enc }
         lastRecv = nil,       -- { ts, sender, applied, total, bytes, enc }
@@ -194,6 +195,7 @@ function AS:Metrics()
                 lastSyncAt = old.lastSyncAt or (old.lastRecv and old.lastRecv.ts) or 0,
                 dbBaselineTs = old.dbBaselineTs or old.lastLocalScanAt or 0,
                 dbBaselineOwn = (old.dbBaselineOwn == true) or ((old.lastLocalScanAt or 0) > 0),
+                dbBaselineItems = old.dbBaselineItems or (old.lastScan and old.lastScan.items) or 0,
                 scanOverrides = {},
                 lastScan = old.lastScan,
                 lastRecv = old.lastRecv,
@@ -208,6 +210,10 @@ function AS:Metrics()
     if bucket.dbBaselineTs == nil then
         bucket.dbBaselineTs = bucket.lastLocalScanAt or 0
         bucket.dbBaselineOwn = (bucket.lastLocalScanAt or 0) > 0
+    end
+    if bucket.dbBaselineItems == nil then
+        local ls = bucket.lastScan ---@type { items?: number }|nil
+        bucket.dbBaselineItems = (type(ls) == "table" and ls.items) or 0
     end
     if type(bucket.scanOverrides) ~= "table" then
         bucket.scanOverrides = {}
@@ -260,6 +266,7 @@ function AS:ReconcileFullScanBaseline()
             local ls = m.lastScan
             if type(ls) == "table" and (ls.ts or 0) > aucScan + 900 then
                 m.lastScan = nil
+                m.dbBaselineItems = 0
             end
         end
     else
@@ -268,6 +275,7 @@ function AS:ReconcileFullScanBaseline()
             if m.dbBaselineOwn == true then
                 m.dbBaselineTs = 0
                 m.dbBaselineOwn = false
+                m.dbBaselineItems = 0
             end
             m.lastScan = nil
         end
@@ -277,15 +285,20 @@ end
 function AS:FullScanBaselineAt()
     self:ReconcileFullScanBaseline()
     local m = self:Metrics()
-    if not m then return nil, false end
+    if not m then return nil, false, 0 end
     local localTs = m.lastLocalScanAt or 0
     local baseTs = m.dbBaselineTs or 0
     local best = math.max(localTs, baseTs)
     if best <= 0 then
-        return nil, false
+        return nil, false, 0
     end
     local isOwn = (localTs >= best and localTs > 0) or (m.dbBaselineOwn == true and baseTs >= best and baseTs > 0)
-    return best, isOwn
+    local items = m.dbBaselineItems or 0
+    local ls = m.lastScan
+    if items <= 0 and type(ls) == "table" then
+        items = ls.items or 0
+    end
+    return best, isOwn, items
 end
 
 ---------------------------------------------------------------------------

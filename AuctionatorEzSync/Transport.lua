@@ -1201,11 +1201,32 @@ function Transport:BroadcastScan(records, isFull, replyTo, opts)
         alreadySorted = opts.alreadySorted,
     }
 
+    local function buildFullMetaMsg()
+        if not (isFull or replyTo) then return nil end
+        local baseTs, _, baseItems = AS:FullScanBaselineAt()
+        local tNow = now()
+        if isFull then
+            local scanMin = (baseTs and baseTs <= tNow and (tNow - baseTs) <= AS.MAX_AGE_SECONDS)
+                and math.floor(baseTs / 60) or math.floor(tNow / 60)
+            local count = math.max(baseItems or 0, #records)
+            if count < 25 then return nil end
+            return "F1," .. tag .. "," .. rid .. "," .. Codec.B36(scanMin) .. "," .. Codec.B36(count)
+        end
+        if baseTs and baseTs <= tNow and (tNow - baseTs) <= AS.MAX_AGE_SECONDS and (baseItems or 0) >= 25 then
+            return "F1," .. tag .. "," .. rid .. "," .. Codec.B36(math.floor(baseTs / 60)) .. "," .. Codec.B36(baseItems)
+        end
+        return nil
+    end
+    local f1Msg = buildFullMetaMsg()
+
     -- 1) Direct Battle.net-only reply (for Battle.net sync requests)
     if opts.bnetOnly then
         if mMode == "guild" then return 0 end
         local bEnc = bnetEncodingFor(opts.bnetOnly)
         local bnetPackets = Codec.PackBitstreamP4(records, tag, rid, bEnc, Codec.BNET_MAX_LEN, packOpts)
+        if f1Msg then
+            self:EnqueueBNet(opts.bnetOnly, f1Msg, true)
+        end
         for i = 1, #bnetPackets do
             self:EnqueueBNet(opts.bnetOnly, bnetPackets[i], false)
         end
@@ -1229,6 +1250,11 @@ function Transport:BroadcastScan(records, isFull, replyTo, opts)
                 ids8[#ids8 + 1] = gid
             else
                 idsA[#idsA + 1] = gid
+            end
+        end
+        if f1Msg then
+            for _, gid in ipairs(bnetIDs) do
+                self:EnqueueBNet(gid, f1Msg, true)
             end
         end
         if #ids8 > 0 then
@@ -1273,13 +1299,8 @@ function Transport:BroadcastScan(records, isFull, replyTo, opts)
             self:Enqueue(packets[i], { replyTo = replyTo })
         end
         chCount = #packets
-        if isFull and not replyTo then
-            local maxMin = 0
-            for i = 1, #records do
-                if records[i].min and records[i].min > maxMin then maxMin = records[i].min end
-            end
-            if maxMin == 0 then maxMin = math.floor(now() / 60) end
-            self:Enqueue("F1," .. tag .. "," .. rid .. "," .. Codec.B36(maxMin) .. "," .. Codec.B36(#records), { priority = true })
+        if f1Msg then
+            self:Enqueue(f1Msg, { priority = true, replyTo = replyTo })
         end
         local viaLbl = (mMode == "guild") and "Guild" or "Channel"
         if #bnetIDs == 0 then
@@ -1497,6 +1518,17 @@ local function touchBNetPeer(gid, peerName)
     return bp
 end
 
+local function handleInboundFullMeta(sender, scanMinStr, countStr)
+    local scanMin = Codec.N36(scanMinStr)
+    local n = Codec.N36(countStr) or 0
+    if n > 0 then touchPeer(sender, { items = n }) end
+    if scanMin and scanMin > 0 and n >= 25 and AS.Bridge and AS.Bridge.OnPeerFullScanMeta then
+        AS.Bridge:OnPeerFullScanMeta(sender, scanMin * 60, n)
+    end
+    AS:Fire("NET_FX", "rx", sender, "F1", n)
+    AS:LogFeed(string.format("%s is sharing %s prices.", sender, AS.FmtCount(n)), "rx")
+end
+
 ---------------------------------------------------------------------------
 -- Shared inbound price batch handler (FIFO async so bursts never drop)
 ---------------------------------------------------------------------------
@@ -1605,11 +1637,8 @@ local function onAddonMessage(prefix, text, dist, sender)
     touchPeer(sender)
 
     if kind == "F1" then
-        local _, countStr = body:match("^([^,]+),([^,]+)$")
-        local n = Codec.N36(countStr) or 0
-        if n > 0 then touchPeer(sender, { items = n }) end
-        AS:Fire("NET_FX", "rx", sender, "F1", n)
-        AS:LogFeed(string.format("%s is sharing %s prices.", sender, AS.FmtCount(n)), "rx")
+        local minStr, countStr = body:match("^([^,]+),([^,]+)$")
+        handleInboundFullMeta(sender, minStr, countStr)
     elseif kind == "S1" then
         AS:Fire("NET_FX", "rx", sender, "S1", 0)
         if pausedReason() or answeredRids[rid] or hasChannelPriceQueued() then return end
@@ -1804,6 +1833,18 @@ local function onBNAddonMessage(prefix, text, _, senderGameAccountID)
         if (not bp.probed or (bp.enc ~= "8bit" and (now() - (bp.probedAt or 0)) >= 120)) and not pausedReason() then
             Transport:StartBNetProbe(senderGameAccountID)
         end
+        return
+    end
+
+    -- F1 full-scan metadata over Battle.net
+    local fTag, _, fMin, fCount = text:match("^F1,([^,]+),([^,]+),([^,]+),([^,]+)$")
+    if fTag then
+        if fTag ~= myTag then return end
+        local existingBp = Transport.bnetPeers[senderGameAccountID]
+        local peerName = (existingBp and existingBp.name) or resolveBNetSenderName(senderGameAccountID)
+        if isMe(peerName) or Transport:IsMuted(peerName) then return end
+        touchBNetPeer(senderGameAccountID, peerName)
+        handleInboundFullMeta(peerName, fMin, fCount)
         return
     end
 

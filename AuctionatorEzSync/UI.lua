@@ -1050,7 +1050,13 @@ function UI:Refresh()
     f._kpiDensity._sub:SetText(string.format("Messages: %s / %s", AS.FmtCount(lifeTxP), AS.FmtCount(lifeRxP)))
 
     local ls = m.lastScan
-    if ls then
+    local baseTs, baseOwn, baseItems = AS:FullScanBaselineAt()
+    if baseTs and (not ls or baseTs > (ls.ts or 0)) then
+        local countLbl = (baseItems and baseItems > 0) and (AS.FmtCount(baseItems) .. " items") or "Full DB scan"
+        f._scanLine1:SetText(countLbl .. (baseOwn and " (Your scan)" or " (Synced)"))
+        f._scanLine2:SetText(AS.ClockText(baseTs, true) .. " (" .. AS.RelAge(baseTs, true) .. ")")
+        f._scanLine3:SetText("Database: " .. AS.FmtCount(myCount) .. " items")
+    elseif ls then
         f._scanLine1:SetText(AS.FmtCount(ls.items or 0) .. " items scanned")
         f._scanLine2:SetText(AS.ClockText(ls.ts, true) .. " (" .. AS.RelAge(ls.ts, true) .. ")")
         f._scanLine3:SetText("Database: " .. AS.FmtCount(myCount) .. " items")
@@ -1186,151 +1192,157 @@ end
 
 local function positionAHBadge(btn, ahFrame)
     if not (btn and ahFrame) then return end
+    local xOff = -30
     btn:ClearAllPoints()
-    btn:SetPoint("TOPRIGHT", ahFrame, "TOPRIGHT", -30, -2)
-    if not (ahFrame.GetChildren and ahFrame.GetRight and btn.GetLeft) then return end
+    btn:SetPoint("TOPRIGHT", ahFrame, "TOPRIGHT", xOff, -2)
+    if not (ahFrame.GetChildren and ahFrame.GetRight) then return end
     local okR, ahRight = pcall(ahFrame.GetRight, ahFrame)
     if not okR or type(ahRight) ~= "number" then return end
+    local ahTop = nil
+    if ahFrame.GetTop then
+        local okT, valT = pcall(ahFrame.GetTop, ahFrame)
+        if okT and type(valT) == "number" then ahTop = valT end
+    end
     local ahWidth = (ahFrame.GetWidth and ahFrame:GetWidth()) or 800
     local btnW = (btn.GetWidth and btn:GetWidth()) or 160
+    local btnH = (btn.GetHeight and btn:GetHeight()) or 18
+    local bT = ahTop and (ahTop - 2) or (btn.GetTop and btn:GetTop())
+    local bB = ahTop and (bT - btnH) or (btn.GetBottom and btn:GetBottom())
+    if type(bT) ~= "number" or type(bB) ~= "number" then return end
     local children = { ahFrame:GetChildren() }
     for _ = 1, 4 do
-        local bL, bR, bT, bB = btn:GetLeft(), btn:GetRight(), btn:GetTop(), btn:GetBottom()
-        if type(bL) ~= "number" or type(bR) ~= "number" or type(bT) ~= "number" or type(bB) ~= "number" then
-            return
-        end
+        local bR = ahRight + xOff
+        local bL = bR - btnW
         local shifted = false
         for i = 1, #children do
             local c = children[i]
             if c and c ~= btn and c ~= ahFrame.NineSlice and c ~= ahFrame.TitleContainer and c ~= ahFrame.CloseButton
                 and c.IsShown and c:IsShown() and c.GetLeft and c.GetRight and c.GetTop and c.GetBottom then
                 local cL, cR, cT, cB = c:GetLeft(), c:GetRight(), c:GetTop(), c:GetBottom()
-                if type(cL) == "number" and type(cR) == "number" and type(cT) == "number" and type(cB) == "number"
-                    and bL < cR and bR > cL and bB < cT and bT > cB then
-                    local newOff = (cL - ahRight) - 4
-                    if math.abs(newOff) + btnW > ahWidth * 0.48 then
-                        btn:ClearAllPoints()
-                        btn:SetPoint("TOPLEFT", ahFrame, "TOPLEFT", 66, -2)
-                        return
+                if type(cL) == "number" and type(cR) == "number" and type(cT) == "number" and type(cB) == "number" then
+                    local cW, cH = cR - cL, cT - cB
+                    if cW > 0 and cW < ahWidth * 0.5 and cH > 0 and cH <= 42
+                        and bL < cR and bR > cL and bB < cT and bT > cB then
+                        xOff = (cL - ahRight) - 4
+                        if math.abs(xOff) + btnW > ahWidth * 0.48 then
+                            btn:ClearAllPoints()
+                            btn:SetPoint("TOPLEFT", ahFrame, "TOPLEFT", 66, -2)
+                            return
+                        end
+                        shifted = true
+                        break
                     end
-                    btn:ClearAllPoints()
-                    btn:SetPoint("TOPRIGHT", ahFrame, "TOPRIGHT", newOff, -2)
-                    shifted = true
-                    break
                 end
             end
         end
-        if not shifted then return end
+        if not shifted then break end
     end
+    btn:ClearAllPoints()
+    btn:SetPoint("TOPRIGHT", ahFrame, "TOPRIGHT", xOff, -2)
 end
 
 function UI:AttachAHBadge()
-    if self.ahBadge then
-        local ah = rawget(_G, "AuctionHouseFrame")
-        raiseBadgeLevel(self.ahBadge, ah)
-        self.ahBadge:Show()
-        self:UpdateAHBadge()
-        positionAHBadge(self.ahBadge, ah)
-        if C_Timer and C_Timer.After and ah then
-            C_Timer.After(0.1, function() positionAHBadge(self.ahBadge, ah) end)
-        end
-        return self.ahBadge
-    end
     local ahFrame = rawget(_G, "AuctionHouseFrame")
     if not ahFrame then return nil end
 
-    local btn = CreateFrame("Button", "AuctionatorEzSyncAHBadge", ahFrame, BACKDROP_TEMPLATE)
-    btn:SetSize(160, 18)
-    btn:SetPoint("TOPRIGHT", ahFrame, "TOPRIGHT", -30, -2)
-    raiseBadgeLevel(btn, ahFrame)
-    if btn.SetBackdrop then
-        btn:SetBackdrop({
-            bgFile = "Interface\\Buttons\\WHITE8X8",
-            edgeFile = "Interface\\Buttons\\WHITE8X8",
-            edgeSize = 1,
-            insets = { left = 1, right = 1, top = 1, bottom = 1 },
-        })
-        btn:SetBackdropColor(0.08, 0.06, 0.04, 0.90)
-        btn:SetBackdropBorderColor(0.68, 0.54, 0.26, 0.95)
+    local btn = self.ahBadge
+    if not btn then
+        btn = CreateFrame("Button", "AuctionatorEzSyncAHBadge", ahFrame, BACKDROP_TEMPLATE)
+        btn:SetSize(160, 18)
+        if btn.SetBackdrop then
+            btn:SetBackdrop({
+                bgFile = "Interface\\Buttons\\WHITE8X8",
+                edgeFile = "Interface\\Buttons\\WHITE8X8",
+                edgeSize = 1,
+                insets = { left = 1, right = 1, top = 1, bottom = 1 },
+            })
+            btn:SetBackdropColor(0.08, 0.06, 0.04, 0.90)
+            btn:SetBackdropBorderColor(0.68, 0.54, 0.26, 0.95)
+        end
+
+        local dot = btn:CreateTexture(nil, "OVERLAY")
+        dot:SetSize(7, 7)
+        dot:SetPoint("LEFT", 7, 0)
+        dot:SetColorTexture(0.60, 0.58, 0.54, 1)
+
+        local txt = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        txt:SetPoint("LEFT", dot, "RIGHT", 5, 0)
+        txt:SetTextColor(0.95, 0.90, 0.78, 1)
+        txt:SetText("EzSync DB: No scan")
+
+        btn._dot = dot
+        btn._text = txt
+
+        btn:SetScript("OnClick", function()
+            UI:Toggle()
+        end)
+        btn:SetScript("OnEnter", function(selfBtn)
+            if selfBtn.SetBackdropBorderColor then
+                selfBtn:SetBackdropBorderColor(1.0, 0.84, 0.36, 1.0)
+            end
+            if not (GameTooltip and GameTooltip.SetOwner) then return end
+            GameTooltip:SetOwner(selfBtn, "ANCHOR_BOTTOMLEFT")
+            GameTooltip:AddLine("Auctionator EzSync  v" .. AS.version, 1.0, 0.82, 0.0)
+            local baseTs, isOwn = AS:FullScanBaselineAt()
+            if baseTs then
+                local age = AS.FmtPreciseAge(baseTs) or AS.RelAge(baseTs, true)
+                local src = isOwn and "Your scan" or "Synced"
+                GameTooltip:AddDoubleLine("Full DB Scan:", AS.ClockText(baseTs, true) .. " (" .. age .. ") – " .. src, 0.82, 0.76, 0.62, 1, 1, 1)
+            else
+                GameTooltip:AddDoubleLine("Full DB Scan:", "None yet", 0.82, 0.76, 0.62, 1.0, 0.55, 0.35)
+            end
+            local lastSync = AS:LastSyncAt()
+            if lastSync then
+                GameTooltip:AddDoubleLine("Latest Sync:", AS.ClockText(lastSync, true) .. " (" .. AS.RelAge(lastSync, true) .. ")", 0.82, 0.76, 0.62, 0.52, 0.92, 0.70)
+            else
+                GameTooltip:AddDoubleLine("Latest Sync:", "Never", 0.82, 0.76, 0.62, 0.76, 0.70, 0.56)
+            end
+            if AS.Bridge and AS.Bridge.CountRecentPrices then
+                local recentTotal, recentSynced = AS.Bridge:CountRecentPrices(7200)
+                local suffix = recentSynced > 0 and (" (" .. AS.FmtCount(recentSynced) .. " synced)") or ""
+                GameTooltip:AddDoubleLine("Fresh Prices (2h):", AS.FmtCount(recentTotal) .. " unique" .. suffix, 0.82, 0.76, 0.62, 0.52, 0.92, 0.70)
+            end
+            if AS.Transport then
+                local statusText = AS.Transport:StatusLabel()
+                local peers = AS.Transport:GetOnlinePeers()
+                GameTooltip:AddDoubleLine("Status:", tostring(statusText), 0.82, 0.76, 0.62, 0.95, 0.88, 0.70)
+                GameTooltip:AddDoubleLine("Online Allies:", tostring(#peers), 0.82, 0.76, 0.62, 1, 1, 1)
+            end
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine("Click to open Auctionator EzSync.", 0.62, 0.80, 1.0)
+            GameTooltip:Show()
+        end)
+        btn:SetScript("OnLeave", function(selfBtn)
+            if selfBtn.SetBackdropBorderColor then
+                selfBtn:SetBackdropBorderColor(0.68, 0.54, 0.26, 0.95)
+            end
+            if GameTooltip and GameTooltip.Hide then GameTooltip:Hide() end
+        end)
+
+        local acc = 0
+        btn:SetScript("OnUpdate", function(_, dt)
+            acc = acc + dt
+            if acc >= 15.0 then
+                acc = 0
+                UI:UpdateAHBadge()
+            end
+        end)
+        btn:SetScript("OnShow", function()
+            UI:UpdateAHBadge()
+        end)
+        self.ahBadge = btn
     end
 
-    local dot = btn:CreateTexture(nil, "OVERLAY")
-    dot:SetSize(7, 7)
-    dot:SetPoint("LEFT", 7, 0)
-    dot:SetColorTexture(0.60, 0.58, 0.54, 1)
-
-    local txt = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    txt:SetPoint("LEFT", dot, "RIGHT", 5, 0)
-    txt:SetTextColor(0.95, 0.90, 0.78, 1)
-    txt:SetText("EzSync DB: No scan")
-
-    btn._dot = dot
-    btn._text = txt
-
-    btn:SetScript("OnClick", function()
-        UI:Toggle()
-    end)
-    btn:SetScript("OnEnter", function(selfBtn)
-        if selfBtn.SetBackdropBorderColor then
-            selfBtn:SetBackdropBorderColor(1.0, 0.84, 0.36, 1.0)
-        end
-        if not (GameTooltip and GameTooltip.SetOwner) then return end
-        GameTooltip:SetOwner(selfBtn, "ANCHOR_BOTTOMLEFT")
-        GameTooltip:AddLine("Auctionator EzSync  v" .. AS.version, 1.0, 0.82, 0.0)
-        local baseTs, isOwn = AS:FullScanBaselineAt()
-        if baseTs then
-            local age = AS.FmtPreciseAge(baseTs) or AS.RelAge(baseTs, true)
-            local src = isOwn and "Your scan" or "Synced"
-            GameTooltip:AddDoubleLine("Full DB Scan:", AS.ClockText(baseTs, true) .. " (" .. age .. ") – " .. src, 0.82, 0.76, 0.62, 1, 1, 1)
-        else
-            GameTooltip:AddDoubleLine("Full DB Scan:", "None yet", 0.82, 0.76, 0.62, 1.0, 0.55, 0.35)
-        end
-        local lastSync = AS:LastSyncAt()
-        if lastSync then
-            GameTooltip:AddDoubleLine("Latest Sync:", AS.ClockText(lastSync, true) .. " (" .. AS.RelAge(lastSync, true) .. ")", 0.82, 0.76, 0.62, 0.52, 0.92, 0.70)
-        else
-            GameTooltip:AddDoubleLine("Latest Sync:", "Never", 0.82, 0.76, 0.62, 0.76, 0.70, 0.56)
-        end
-        if AS.Bridge and AS.Bridge.CountRecentPrices then
-            local recentTotal, recentSynced = AS.Bridge:CountRecentPrices(7200)
-            local suffix = recentSynced > 0 and (" (" .. AS.FmtCount(recentSynced) .. " synced)") or ""
-            GameTooltip:AddDoubleLine("Fresh Prices (2h):", AS.FmtCount(recentTotal) .. " unique" .. suffix, 0.82, 0.76, 0.62, 0.52, 0.92, 0.70)
-        end
-        if AS.Transport then
-            local statusText = AS.Transport:StatusLabel()
-            local peers = AS.Transport:GetOnlinePeers()
-            GameTooltip:AddDoubleLine("Status:", tostring(statusText), 0.82, 0.76, 0.62, 0.95, 0.88, 0.70)
-            GameTooltip:AddDoubleLine("Online Allies:", tostring(#peers), 0.82, 0.76, 0.62, 1, 1, 1)
-        end
-        GameTooltip:AddLine(" ")
-        GameTooltip:AddLine("Click to open Auctionator EzSync.", 0.62, 0.80, 1.0)
-        GameTooltip:Show()
-    end)
-    btn:SetScript("OnLeave", function(selfBtn)
-        if selfBtn.SetBackdropBorderColor then
-            selfBtn:SetBackdropBorderColor(0.68, 0.54, 0.26, 0.95)
-        end
-        if GameTooltip and GameTooltip.Hide then GameTooltip:Hide() end
-    end)
-
-    local acc = 0
-    btn:SetScript("OnUpdate", function(_, dt)
-        acc = acc + dt
-        if acc >= 15.0 then
-            acc = 0
-            UI:UpdateAHBadge()
-        end
-    end)
-    btn:SetScript("OnShow", function()
-        UI:UpdateAHBadge()
-    end)
-
-    self.ahBadge = btn
+    raiseBadgeLevel(btn, ahFrame)
     btn:Show()
     self:UpdateAHBadge()
     positionAHBadge(btn, ahFrame)
     if C_Timer and C_Timer.After then
-        C_Timer.After(0.1, function() positionAHBadge(btn, ahFrame) end)
+        C_Timer.After(0.1, function()
+            if UI.ahBadge and ahFrame and (not ahFrame.IsShown or ahFrame:IsShown()) then
+                positionAHBadge(UI.ahBadge, ahFrame)
+            end
+        end)
     end
     return btn
 end

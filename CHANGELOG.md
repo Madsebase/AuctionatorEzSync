@@ -3,8 +3,8 @@
 ## Unreleased
 
 ### Improvements
-- **Added a 2-hour unique fresh price count to the Auction House badge tooltip** so hovering the badge shows exactly how many unique prices were scanned or synced recently, even when updates come from partial or multi-player transfers.
-- **Improved Auction House badge placement and multi-player full-sync tracking:** The badge now automatically slides out of the way (or moves to the left side of the title bar) if another addon places a button in the top-right corner, and multi-player parallel syncs now update the Full DB Scan timestamp together.
+- **Added real Full Scan size and freshness sharing across Battle.net and the hidden channel:** Full scans (including small changed-only updates) now share the real unique item count and scan time so your Auction House badge, **Fresh Prices (2h)** hover count, and **Price Stats** scan card stay accurate and agree with each other – without inflating counts with older 21-day database history.
+- **Improved Auction House badge placement and midnight tooltip ages:** The badge automatically slides left (or moves beside the portrait) around other title-bar buttons while ignoring full-window overlays, and items scanned shortly before midnight now show exact minutes/hours instead of *1 days*.
 
 ## v0.8.2
 

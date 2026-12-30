@@ -1155,6 +1155,7 @@ def test_9_multipeer_s1_relay_and_bnet_sync():
     ez["state"]["sent_messages"].clear()
     rob["ns"].Transport.RequestSync(rob["ns"].Transport)
     rob["ns"].Transport.FlushBNetAll(rob["ns"].Transport)
+    ez["state"]["clock"] += 5.0
     ez["ns"].Transport.FlushBNetAll(ez["ns"].Transport)
     ez_bnet_p4 = [m for m in ez["state"]["sent_messages"] if m[2] == "BNET" and m[1].startswith(b"P4,")]
     ez_chan_p4 = [m for m in ez["state"]["sent_messages"] if m[2] == "CHANNEL" and m[1].startswith(b"P4,")]
@@ -1303,6 +1304,7 @@ def test_11_audit_fixes():
     rob["ns"].Transport.RequestSync(rob["ns"].Transport)
     rob["ns"].Transport.FlushAll(rob["ns"].Transport)
     rob["ns"].Transport.FlushBNetAll(rob["ns"].Transport)
+    ez["state"]["clock"] += 5.0
     ez["ns"].Transport.FlushBNetAll(ez["ns"].Transport)
     ez_bnet_p4 = [m for m in ez["state"]["sent_messages"] if m[2] == "BNET" and m[1].startswith(b"P4,")]
     assert len(ez_bnet_p4) == 1, f"Audit #1 failed: expected 1 BNet P4 reply, got {len(ez_bnet_p4)}"
@@ -2146,7 +2148,7 @@ def test_15_tooltip_age_ah_badge_and_suffix_names():
     m.lastLocalScanAt = t_now - 300
     m.dbBaselineTs = t_now - 300
     m.dbBaselineOwn = True
-    healed_ts, healed_own = ns.FullScanBaselineAt(ns)
+    healed_ts, healed_own, _healed_items = ns.FullScanBaselineAt(ns)
     assert healed_ts == t_now - (13 * 3600) and healed_own is True, (
         f"SavedState self-heal failed! got ts={healed_ts}, own={healed_own}"
     )
@@ -2222,7 +2224,7 @@ def test_16_audit_v082_sync_hardening():
     batch_600 = to_lua_records(p2["lua"], make_records(600, seed=1601, base_min=(t_now - 300) // 60))
     assert p2["ns"].Bridge.ApplyPeerRecords(p2["ns"].Bridge, "PartialPeer", batch_600) == 600
     p2["run_timers"](9.0)
-    ts_after_partial, own_after_partial = p2["ns"].FullScanBaselineAt(p2["ns"])
+    ts_after_partial, own_after_partial, _ = p2["ns"].FullScanBaselineAt(p2["ns"])
     assert ts_after_partial == t_now - (13 * 3600) and own_after_partial is True, (
         f"Audit #2a failed: 600-item partial shifted baseline to {ts_after_partial}"
     )
@@ -2236,7 +2238,7 @@ def test_16_audit_v082_sync_hardening():
     # Before 8s settle: still old baseline so mid-burst packets are not dropped
     assert p2["ns"].FullScanBaselineAt(p2["ns"])[0] == t_now - (13 * 3600)
     p2["run_timers"](9.0)
-    ts_after_full, own_after_full = p2["ns"].FullScanBaselineAt(p2["ns"])
+    ts_after_full, own_after_full, _ = p2["ns"].FullScanBaselineAt(p2["ns"])
     assert ts_after_full == want_min_ts and own_after_full is False, (
         f"Audit #2b failed: full burst did not commit baseline! got ts={ts_after_full}, own={own_after_full}"
     )
@@ -2453,7 +2455,7 @@ def test_16_audit_v082_sync_hardening():
     assert p13["ns"].Bridge.ApplyPeerRecords(p13["ns"].Bridge, "Import", imp_rec, p13["lua"].table(trusted=True)) == 1
     assert p13["ns"].Transport.IsMuted(p13["ns"].Transport, "Import") is False
 
-    # v0.8.3: Multi-peer burst accumulation (1200 + 1200 across two senders -> advances baseline)
+    # v0.8.3: Multi-peer burst accumulation (1200 + 1200 across two senders + stray 1-item 5h-old packet ignored)
     pm = make_peer("MultiBurst", now_ts=t_now)
     pm["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
     pm["fire_event"]("PLAYER_LOGIN")
@@ -2461,25 +2463,30 @@ def test_16_audit_v082_sync_hardening():
     mm.lastLocalScanAt = t_now - (13 * 3600)
     mm.dbBaselineTs = t_now - (13 * 3600)
     mm.dbBaselineOwn = True
+    # Seed 5,000 historical DB items so we prove CountRecentPrices uses dbBaselineItems (2,400), NOT 5,000!
+    for hid in range(90000, 95000):
+        pm["auc_db"][str(hid)] = pm["lua"].table(m=100, h=pm["lua"].table(**{"0": 100}), l=pm["lua"].table(), a=pm["lua"].table())
     mb_min = (t_now - 240) // 60
-    mb_a = make_records(1200, seed=1701, base_min=mb_min)
-    mb_b = make_records(1200, seed=1702, base_min=mb_min)
-    for r in mb_a:
-        r["id"] += 10000
-        r["min"] = mb_min
-    for r in mb_b:
-        r["id"] += 50000
-        r["min"] = mb_min
-    assert pm["ns"].Bridge.ApplyPeerRecords(pm["ns"].Bridge, "PeerA", to_lua_records(pm["lua"], mb_a)) == 1200
-    assert pm["ns"].Bridge.ApplyPeerRecords(pm["ns"].Bridge, "PeerB", to_lua_records(pm["lua"], mb_b)) == 1200
+    mb_a = [{"id": 90000 + i, "price": 500 + i, "qty": 1, "min": mb_min, "keyKind": 0, "keyExtra": None} for i in range(1300)]
+    mb_b = [{"id": 91300 + i, "price": 600 + i, "qty": 1, "min": mb_min, "keyKind": 0, "keyExtra": None} for i in range(1300)]
+    assert pm["ns"].Bridge.ApplyPeerRecords(pm["ns"].Bridge, "PeerA", to_lua_records(pm["lua"], mb_a)) == 1300
+    # Stray 1-item 5h-old packet mid-burst MUST NOT drag the burst timestamp backward!
+    stray = to_lua_records(pm["lua"], [{"id": 88888, "price": 5000, "qty": 1, "min": (t_now - 5 * 3600) // 60, "keyKind": 0, "keyExtra": None}])
+    pm["ns"].Bridge.ApplyPeerRecords(pm["ns"].Bridge, "StrayPeer", stray)
+    assert pm["ns"].Bridge.ApplyPeerRecords(pm["ns"].Bridge, "PeerB", to_lua_records(pm["lua"], mb_b)) == 1300
     pm["run_timers"](9.0)
-    mb_ts, mb_own = pm["ns"].FullScanBaselineAt(pm["ns"])
-    assert mb_ts == mb_min * 60 and mb_own is False, f"Multi-peer burst failed: ts={mb_ts} own={mb_own}"
+    mb_ts, mb_own, mb_items = pm["ns"].FullScanBaselineAt(pm["ns"])
+    assert mb_ts == mb_min * 60 and mb_own is False and mb_items == 2600, (
+        f"Multi-peer burst failed: ts={mb_ts} own={mb_own} items={mb_items}"
+    )
 
-    # v0.8.3: CountRecentPrices(2h) + AH pill tooltip line + auto-shuffle around overlapping sibling
+    # v0.8.3: CountRecentPrices(2h) uses dbBaselineItems (2600), NOT 5000+ historical DB count!
     tot_rec, syn_rec = pm["ns"].Bridge.CountRecentPrices(pm["ns"].Bridge, 2 * 3600)
-    assert tot_rec == 2400 and syn_rec == 2400, f"CountRecentPrices mismatch: total={tot_rec} synced={syn_rec}"
+    assert tot_rec == 2600 and syn_rec == 2600, (
+        f"CountRecentPrices mismatch: total={tot_rec} synced={syn_rec}"
+    )
 
+    # v0.8.3: AH pill tooltip line + auto-shuffle (ignores full-window child, dodges 2 siblings via pure math, flips on wide blocker)
     g_m = pm["lua"].globals()
     tt_m = []
     g_m._py_tt_m = lambda l, r: tt_m.append((str(l), str(r)))
@@ -2487,43 +2494,140 @@ def test_16_audit_v082_sync_hardening():
     ah_m = g_m.CreateFrame("Frame", "AuctionHouseFrame", g_m.UIParent)
     ah_m.SetSize(ah_m, 800, 500)
     ah_m.GetRight = lambda _s: 1000.0
+    ah_m.GetTop = lambda _s: 600.0
     ah_m.GetWidth = lambda _s: 800.0
-    blocker = g_m.CreateFrame("Button", "OtherAddonBtn", ah_m)
-    blk_rect = {"l": 910.0, "r": 970.0, "t": 600.0, "b": 580.0}
-    blocker.GetLeft = lambda _s: blk_rect["l"]
-    blocker.GetRight = lambda _s: blk_rect["r"]
-    blocker.GetTop = lambda _s: blk_rect["t"]
-    blocker.GetBottom = lambda _s: blk_rect["b"]
-    ah_m.GetChildren = lambda _s: (blocker,)
+    full_overlay = g_m.CreateFrame("Frame", "FullOverlay", ah_m)
+    full_overlay.GetLeft = lambda _s: 200.0
+    full_overlay.GetRight = lambda _s: 1000.0
+    full_overlay.GetTop = lambda _s: 600.0
+    full_overlay.GetBottom = lambda _s: 100.0
+    blocker1 = g_m.CreateFrame("Button", "OtherAddonBtn1", ah_m)
+    blk1_rect = {"l": 910.0, "r": 970.0, "t": 600.0, "b": 580.0}
+    blocker1.GetLeft = lambda _s: blk1_rect["l"]
+    blocker1.GetRight = lambda _s: blk1_rect["r"]
+    blocker1.GetTop = lambda _s: blk1_rect["t"]
+    blocker1.GetBottom = lambda _s: blk1_rect["b"]
+    blocker2 = g_m.CreateFrame("Button", "OtherAddonBtn2", ah_m)
+    blocker2.GetLeft = lambda _s: 840.0
+    blocker2.GetRight = lambda _s: 905.0
+    blocker2.GetTop = lambda _s: 600.0
+    blocker2.GetBottom = lambda _s: 580.0
+    ah_m.GetChildren = lambda _s: (full_overlay,)
     g_m.AuctionHouseFrame = ah_m
     badge_m = pm["ns"].UI.AttachAHBadge(pm["ns"].UI)
     assert badge_m is not None
-    # Hover emits Fresh Prices (2h)
-    badge_m.GetScript(badge_m, "OnEnter")(badge_m)
-    assert any("Fresh Prices (2h):" in row[0] and "2.4k unique" in row[1] for row in tt_m), f"Missing fresh count tooltip: {tt_m}"
-
-    # Track active badge anchor and derived rect for auto-shuffle assertions
     pt_state = {"p": "TOPRIGHT", "x": -30.0}
     def b_set_point(_s, point, _rel, _rp, x=0, _y=0):
         pt_state["p"] = str(point)
         pt_state["x"] = float(x)
     badge_m.SetPoint = b_set_point
     badge_m.GetWidth = lambda _s: 160.0
-    badge_m.GetLeft = lambda _s: (1000.0 + pt_state["x"] - 160.0) if pt_state["p"] == "TOPRIGHT" else (200.0 + pt_state["x"])
-    badge_m.GetRight = lambda _s: (1000.0 + pt_state["x"]) if pt_state["p"] == "TOPRIGHT" else (200.0 + pt_state["x"] + 160.0)
+    badge_m.GetHeight = lambda _s: 18.0
+    # Return STALE GetLeft/GetRight to prove pure-math multi-sibling dodging works!
+    badge_m.GetLeft = lambda _s: 810.0
+    badge_m.GetRight = lambda _s: 970.0
     badge_m.GetTop = lambda _s: 598.0
     badge_m.GetBottom = lambda _s: 580.0
 
-    # Sibling covers -30..-90 -> badge shifts left to x = (910 - 1000) - 4 = -94
+    # Full-window child must be ignored -> stays at TOPRIGHT -30
     pm["ns"].UI.AttachAHBadge(pm["ns"].UI)
-    assert pt_state["p"] == "TOPRIGHT" and pt_state["x"] == -94.0, f"Expected shift left to -94, got {pt_state}"
+    assert pt_state["p"] == "TOPRIGHT" and pt_state["x"] == -30.0, f"Full overlay misplaced badge: {pt_state}"
 
-    # Wide sibling fills right half -> badge flips to TOPLEFT (66, -2)
-    blk_rect["l"] = 700.0
+    # Two side-by-side title-bar siblings -> shifts past BOTH to x = (840 - 1000) - 4 = -164
+    ah_m.GetChildren = lambda _s: (full_overlay, blocker1, blocker2)
+    pm["ns"].UI.AttachAHBadge(pm["ns"].UI)
+    assert pt_state["p"] == "TOPRIGHT" and pt_state["x"] == -164.0, f"Expected shift past 2 siblings to -164, got {pt_state}"
+
+    # Wide title-bar blocker fills right half -> flips to TOPLEFT (66, -2)
+    blk1_rect["l"] = 700.0
+    ah_m.GetChildren = lambda _s: (full_overlay, blocker1)
     pm["ns"].UI.AttachAHBadge(pm["ns"].UI)
     assert pt_state["p"] == "TOPLEFT" and pt_state["x"] == 66.0, f"Expected flip to TOPLEFT 66, got {pt_state}"
 
-    print("  OK: All audit v0.8.2 + v0.8.3 pill/burst hardening checks verified!")
+    # Hover emits Fresh Prices (2h)
+    badge_m.GetScript(badge_m, "OnEnter")(badge_m)
+    assert any("Fresh Prices (2h):" in row[0] and "2.6k unique" in row[1] for row in tt_m), f"Missing fresh count tooltip: {tt_m}"
+
+    # v0.8.3: F1 delta-only full scan over BNet updates baseline & Price Stats card; spoofed F1 rejected!
+    pf = make_peer("F1Sync", now_ts=t_now, bnet_friends=[{"name": "ScannerPal", "gameID": 202}])
+    pf["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    pf["fire_event"]("PLAYER_LOGIN")
+    mf = pf["ns"].Metrics(pf["ns"])
+    mf.lastLocalScanAt = t_now - (6 * 3600)
+    mf.dbBaselineTs = t_now - (6 * 3600)
+    mf.dbBaselineOwn = True
+    mf.dbBaselineItems = 35000
+    f1_min = (t_now - 120) // 60
+    f1_tag = pf["ns"].MarketTag(pf["ns"])
+    f1_msg = f"F1,{f1_tag},fr1,{pf['ns'].Codec.B36(f1_min)},{pf['ns'].Codec.B36(39800)}".encode("latin-1")
+    pf["deliver_bnet"](202, "AucEzSync", f1_msg)
+    # Spoofed F1 with 0 accepted prices MUST NOT update baseline
+    pf["run_timers"](9.0)
+    assert pf["ns"].FullScanBaselineAt(pf["ns"])[0] == t_now - (6 * 3600), "Spoofed F1 with 0 prices updated baseline!"
+    # Now send F1 + 20 real changed items on top of 6h-old DB -> commits (t_now - 120, False, 39800)
+    delta_recs = to_lua_records(pf["lua"], [{"id": 30000 + i, "price": 5000 + i * 10, "qty": 1, "min": f1_min, "keyKind": 0, "keyExtra": None} for i in range(20)])
+    p4_delta, _ = pf["ns"].Codec.PackBitstreamP4(delta_recs, f1_tag, "fr2", "8bit", 3980)
+    pf["deliver_bnet"](202, "AucEzSync", f1_msg)
+    pf["deliver_bnet"](202, "AucEzSync", p4_delta[1].encode("latin-1"))
+    pf["run_timers"](9.0)
+    f_ts, f_own, f_items = pf["ns"].FullScanBaselineAt(pf["ns"])
+    assert f_ts == f1_min * 60 and f_own is False and f_items == 39800, f"F1 delta full scan failed: ts={f_ts} own={f_own} items={f_items}"
+    ft_tot, ft_syn = pf["ns"].Bridge.CountRecentPrices(pf["ns"].Bridge, 7200)
+    assert ft_tot == 39800 and ft_syn == 39800, f"F1 fresh count mismatch: {ft_tot}/{ft_syn}"
+    # Price Stats scan card agrees with synced full scan even when lastScan is nil
+    mf.lastScan = None
+    pf["ns"].UI.Show(pf["ns"].UI)
+    pf["ns"].UI.SelectTab(pf["ns"].UI, "kpi")
+    pf["ns"].UI.Refresh(pf["ns"].UI)
+    assert "39.8k items (Synced)" in pf["ns"].UI.frame._scanLine1.GetText(pf["ns"].UI.frame._scanLine1)
+
+    # Empty DB + F1(39800) + only 10 items (< 50%) MUST NOT fake a 39.8k baseline
+    pe = make_peer("F1Empty", now_ts=t_now, bnet_friends=[{"name": "FakePal", "gameID": 202}])
+    pe["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    pe["fire_event"]("PLAYER_LOGIN")
+    pe_tag = pe["ns"].MarketTag(pe["ns"])
+    pe["deliver_bnet"](202, "AucEzSync", f"F1,{pe_tag},fe1,{pe['ns'].Codec.B36(f1_min)},{pe['ns'].Codec.B36(39800)}".encode("latin-1"))
+    small_10 = to_lua_records(pe["lua"], [{"id": 100 + i, "price": 500, "qty": 1, "min": f1_min, "keyKind": 0, "keyExtra": None} for i in range(10)])
+    pe_p4, _ = pe["ns"].Codec.PackBitstreamP4(small_10, pe_tag, "fe1", "8bit", 3980)
+    pe["deliver_bnet"](202, "AucEzSync", pe_p4[1].encode("latin-1"))
+    pe["run_timers"](9.0)
+    assert pe["ns"].FullScanBaselineAt(pe["ns"])[2] != 39800, "Empty DB accepted F1(39800) with only 10 items!"
+
+    # v0.8.3: Midnight tooltip override (auctionAge == 1 and 45m ago -> "45m ago"; 30h ago -> "1 days")
+    pt = make_peer("MidnightTip", now_ts=t_now)
+    gt = pt["lua"].globals()
+    tt_t = []
+    gt._py_tt_t = lambda l, r: tt_t.append((str(l), str(r)))
+    gt.AUCTIONATOR_L_AUCTION_AGE = "Auction Age"
+    gt.AUCTIONATOR_L_X_DAYS = "%s days"
+    gt.Auctionator.Constants.SCAN_DAY_0 = t_now - 86400 - 1800  # 00:30 on day 1
+    gt.Auctionator.Config = pt["lua"].table(Options=pt["lua"].table(AUCTION_AGE_TOOLTIPS="auction_age_tooltips"))
+    gt.Auctionator.Tooltip = pt["lua"].table()
+    pt["lua"].execute("""
+        GameTooltip.AddDoubleLine = function(_s, l, r) _py_tt_t(l, r) end
+        Auctionator.Config.Get = function(_o) return true end
+        Auctionator.Tooltip.AddAuctionAgeTip = function(tt, age, _p, _u)
+            tt:AddDoubleLine(AUCTIONATOR_L_AUCTION_AGE, string.format(AUCTIONATOR_L_X_DAYS, tostring(age)))
+        end
+        Auctionator.Tooltip.ShowTipWithPricingDBKey = function(tt, dbKeys, _l, _c)
+            Auctionator.Tooltip.AddAuctionAgeTip(tt, 1, 5000, false)
+        end
+    """)
+    pt["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    pt["fire_event"]("PLAYER_LOGIN")
+    pt["ns"].Bridge.AttachTooltipHook(pt["ns"].Bridge)
+    mt = pt["ns"].Metrics(pt["ns"])
+    mt.dbBaselineTs = t_now - (45 * 60)  # 23:45 on day 0
+    mt.dbBaselineOwn = True
+    tt_t.clear()
+    gt.Auctionator.Tooltip.ShowTipWithPricingDBKey(gt.GameTooltip, pt["lua"].table_from(["12345"]), "item:12345", 1)
+    assert len(tt_t) == 1 and "45m ago" in tt_t[0][1], f"Midnight tooltip failed: {tt_t}"
+    mt.dbBaselineTs = t_now - (30 * 3600)  # 30h ago -> must fall back to "1 days"
+    tt_t.clear()
+    gt.Auctionator.Tooltip.ShowTipWithPricingDBKey(gt.GameTooltip, pt["lua"].table_from(["12345"]), "item:12345", 1)
+    assert len(tt_t) == 1 and "1 days" in tt_t[0][1], f"30h tooltip should stay '1 days', got {tt_t}"
+
+    print("  OK: All audit v0.8.2 + v0.8.3 F1/pill/midnight hardening checks verified!")
 
 
 def main():

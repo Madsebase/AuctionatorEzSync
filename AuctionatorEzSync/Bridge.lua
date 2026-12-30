@@ -26,6 +26,7 @@ AS.Bridge = Bridge
 local MAX_RECENT_PRICES = 25
 local MAX_SCAN_OVERRIDES = 300
 local peerBurst = nil
+local pendingFullMeta = {} -- sender -> { scanTs, count, at }
 
 local OWN_GRACE_SECONDS = 240 -- Keep our own scan over a peer record within 4 min.
 local DEDUP_SECONDS = 5       -- ProcessScan invokes SetPrice asynchronously; avoid double-sending.
@@ -86,13 +87,18 @@ local function saveScanOverride(dbKey, scanTs, deferPrune)
     end
 end
 
-local function updateBulkBaseline(scanTs, isOwn)
+local function updateBulkBaseline(scanTs, isOwn, itemCount)
     if type(scanTs) ~= "number" or scanTs <= 0 then return end
     local m = AS:Metrics()
     if not m then return end
-    if scanTs > (m.dbBaselineTs or 0) then
+    local curBase = m.dbBaselineTs or 0
+    local curItems = m.dbBaselineItems or 0
+    if scanTs > curBase or (scanTs == curBase and type(itemCount) == "number" and itemCount > curItems) then
         m.dbBaselineTs = scanTs
         m.dbBaselineOwn = (isOwn == true)
+        if type(itemCount) == "number" and itemCount > 0 then
+            m.dbBaselineItems = math.floor(itemCount)
+        end
         local ov = m.scanOverrides
         if type(ov) == "table" then
             for k, minVal in pairs(ov) do
@@ -101,6 +107,7 @@ local function updateBulkBaseline(scanTs, isOwn)
                 end
             end
         end
+        Bridge.recentCountCache = nil
     end
 end
 
@@ -227,7 +234,7 @@ local function processScanBody(itemIndexes, isExplicitFull)
             Bridge.sessionScans = Bridge.sessionScans + 1
             m.localFullScans = (m.localFullScans or 0) + 1
             m.lastLocalScanAt = scanTs
-            updateBulkBaseline(scanTs, true)
+            updateBulkBaseline(scanTs, true, #recs)
             m.lastScan = {
                 ts = scanTs,
                 items = #recs,
@@ -298,7 +305,7 @@ local function onHookedSetPrice(_, dbKey, buyoutPrice, available)
     end
 end
 
-function Bridge:GetItemScanTimestamp(dbKey)
+function Bridge:GetItemScanTimestamp(dbKey, auctionAge)
     if type(dbKey) ~= "string" or AS.IsSecret(dbKey) then return nil end
     local t = now()
     local meta = self.localMeta[dbKey]
@@ -316,7 +323,9 @@ function Bridge:GetItemScanTimestamp(dbKey)
     if baseTs and baseTs <= t then
         local baseDay = getScanDay(baseTs)
         local todayDay = getScanDay(t)
-        if baseDay == nil or todayDay == nil or baseDay == todayDay then
+        local sameDay = (baseDay == nil or todayDay == nil or baseDay == todayDay)
+        local crossMidnight = (auctionAge == 1 and baseDay ~= nil and todayDay ~= nil and baseDay == (todayDay - 1) and (t - baseTs) < 86400)
+        if (sameDay and (auctionAge == nil or auctionAge == 0)) or crossMidnight then
             return baseTs
         end
     end
@@ -345,7 +354,7 @@ function Bridge:AttachTooltipHook()
 
     local origAddAge = tt.AddAuctionAgeTip
     tt.AddAuctionAgeTip = function(tooltipFrame, auctionAge, auctionPrice, showUnknown)
-        if auctionAge == 0 and activeTooltipDBKey and tooltipFrame and tooltipFrame.AddDoubleLine then
+        if (auctionAge == 0 or auctionAge == 1) and activeTooltipDBKey and tooltipFrame and tooltipFrame.AddDoubleLine then
             local cfg = Auc.Config
             local enabled = true
             if type(cfg) == "table" and type(cfg.Get) == "function" and type(cfg.Options) == "table" and cfg.Options.AUCTION_AGE_TOOLTIPS then
@@ -353,7 +362,7 @@ function Bridge:AttachTooltipHook()
                 if okCfg then enabled = (val == true) end
             end
             if not enabled then return end
-            local scanTs = Bridge:GetItemScanTimestamp(activeTooltipDBKey)
+            local scanTs = Bridge:GetItemScanTimestamp(activeTooltipDBKey, auctionAge)
             local ageStr = scanTs and AS.FmtPreciseAge(scanTs) or nil
             if ageStr then
                 local ageLabel = rawget(_G, "AUCTIONATOR_L_AUCTION_AGE") or "Auction Age"
@@ -462,14 +471,28 @@ function Bridge:CountRecentPrices(windowSec)
             if not meta.own then synced = synced + 1 end
         end
     end
-    local baseTs, isOwn = AS:FullScanBaselineAt()
+    local baseTs, isOwn, baseItems = AS:FullScanBaselineAt()
     if baseTs and baseTs >= cutoff then
-        local dbCount = self:GetDBItemCount()
-        if dbCount > total then total = dbCount end
-        if not isOwn and dbCount > synced then synced = dbCount end
+        local scanCount = (baseItems and baseItems > 0) and baseItems or self:GetDBItemCount()
+        if scanCount > total then total = scanCount end
+        if not isOwn and scanCount > synced then synced = scanCount end
     end
     self.recentCountCache = { ver = self.dbVersion, bucket = bucket, win = win, total = total, synced = synced }
     return total, synced
+end
+
+function Bridge:OnPeerFullScanMeta(sender, scanTs, uniqueCount)
+    if type(sender) ~= "string" or sender == "" then return end
+    if type(scanTs) ~= "number" or scanTs <= 0 then return end
+    if type(uniqueCount) ~= "number" or uniqueCount < 25 then return end
+    local t = now()
+    if scanTs > (t + 600) or (t - scanTs) > AS.MAX_AGE_SECONDS then return end
+    if scanTs > t then scanTs = t end
+    pendingFullMeta[sender] = {
+        scanTs = scanTs,
+        count = math.floor(uniqueCount),
+        at = t,
+    }
 end
 
 function Bridge:GetDBItemCount()
@@ -737,8 +760,13 @@ function Bridge:ApplyPeerRecords(sender, records, opts)
             local idx = ((applied - 1 - k) % MAX_RECENT_PRICES) + 1
             merged[#merged + 1] = batchRecent[idx]
         end
+        local fMeta = pendingFullMeta[sender]
+        if fMeta and (t - fMeta.at) > 120 then
+            pendingFullMeta[sender] = nil
+            fMeta = nil
+        end
         if applied >= 25 and batchMinTs and m and (m.dbBaselineTs or 0) == 0 and (m.lastLocalScanAt or 0) == 0 then
-            updateBulkBaseline(batchMinTs, false)
+            updateBulkBaseline(batchMinTs, false, applied)
         else
             for k = 1, keepN do
                 local entry = merged[k]
@@ -746,30 +774,62 @@ function Bridge:ApplyPeerRecords(sender, records, opts)
             end
             pruneScanOverrides()
         end
-        if batchMinTs and m and batchMinTs > math.max(m.lastLocalScanAt or 0, m.dbBaselineTs or 0) then
+        local canTrackBurst = (fMeta ~= nil and applied >= 1) or (applied >= 25)
+        local effTs = (fMeta and fMeta.scanTs) or batchMinTs
+        if canTrackBurst and effTs and m and effTs > math.max(m.lastLocalScanAt or 0, m.dbBaselineTs or 0) then
             local prevSeq = (peerBurst and peerBurst.seq) or 0
+            local ignored = false
             if peerBurst then
-                peerBurst.applied = peerBurst.applied + applied
-                if batchMinTs < peerBurst.minTs then peerBurst.minTs = batchMinTs end
-                peerBurst.seq = prevSeq + 1
-            else
-                peerBurst = { applied = applied, minTs = batchMinTs, seq = prevSeq + 1 }
-            end
-            local mySeq = peerBurst.seq
-            local function finalizeBurst()
-                if not peerBurst or peerBurst.seq ~= mySeq then return end
-                local b = peerBurst
-                peerBurst = nil
-                local dbCount = Bridge:GetDBItemCount()
-                local threshold = math.max(2000, math.floor(dbCount * 0.5))
-                if b.applied >= threshold then
-                    updateBulkBaseline(b.minTs, false)
-                    if AS.Transport and AS.Transport.InvalidateDigest then AS.Transport:InvalidateDigest() end
-                    AS:Fire("STATS_UPDATED")
+                if not fMeta and peerBurst.minTs and (peerBurst.minTs - effTs) > 900 then
+                    ignored = true
+                else
+                    peerBurst.applied = peerBurst.applied + applied
+                    if peerBurst.minTs == nil or (effTs < peerBurst.minTs and (peerBurst.minTs - effTs) <= 900) then
+                        peerBurst.minTs = effTs
+                    end
+                    if fMeta and (not peerBurst.metaCount or fMeta.count > peerBurst.metaCount or fMeta.scanTs > (peerBurst.metaTs or 0)) then
+                        peerBurst.metaTs = fMeta.scanTs
+                        peerBurst.metaCount = fMeta.count
+                    end
+                    peerBurst.seq = prevSeq + 1
                 end
+            else
+                peerBurst = {
+                    applied = applied,
+                    minTs = effTs,
+                    metaTs = fMeta and fMeta.scanTs or nil,
+                    metaCount = fMeta and fMeta.count or nil,
+                    seq = prevSeq + 1,
+                }
             end
-            if C_Timer and C_Timer.After then
-                C_Timer.After(8.0, finalizeBurst)
+            if not ignored then
+                local mySeq = peerBurst.seq
+                local function finalizeBurst()
+                    if not peerBurst or peerBurst.seq ~= mySeq then return end
+                    local b = peerBurst
+                    peerBurst = nil
+                    local prevBase = math.max(m.lastLocalScanAt or 0, m.dbBaselineTs or 0)
+                    if b.metaTs and b.metaCount and b.metaCount >= 25 then
+                        local recentBase = (prevBase > 0 and (now() - prevBase) <= 86400)
+                        local need = math.max(25, math.floor(b.metaCount * 0.5))
+                        if (recentBase and b.applied >= 1) or b.applied >= need then
+                            updateBulkBaseline(b.metaTs, false, b.metaCount)
+                            if AS.Transport and AS.Transport.InvalidateDigest then AS.Transport:InvalidateDigest() end
+                            AS:Fire("STATS_UPDATED")
+                        end
+                    else
+                        local dbCount = Bridge:GetDBItemCount()
+                        local threshold = math.max(2000, math.min(math.floor(dbCount * 0.5), 10000))
+                        if b.applied >= threshold then
+                            updateBulkBaseline(b.minTs, false, b.applied)
+                            if AS.Transport and AS.Transport.InvalidateDigest then AS.Transport:InvalidateDigest() end
+                            AS:Fire("STATS_UPDATED")
+                        end
+                    end
+                end
+                if C_Timer and C_Timer.After then
+                    C_Timer.After(8.0, finalizeBurst)
+                end
             end
         end
         local oldIdx = 1
