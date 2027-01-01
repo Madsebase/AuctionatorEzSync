@@ -5,7 +5,9 @@ _G.AuctionatorEzSync = AS
 AS.name = ADDON_NAME
 local getMeta = (C_AddOns and C_AddOns.GetAddOnMetadata) or rawget(_G, "GetAddOnMetadata")
 local metaVer = (type(getMeta) == "function") and select(2, pcall(getMeta, ADDON_NAME, "Version")) or nil
-AS.version = (type(metaVer) == "string" and metaVer ~= "" and not metaVer:find("@", 1, true)) and metaVer or "0.8.3"
+AS.version = (type(metaVer) == "string" and metaVer ~= "" and not metaVer:find("@", 1, true)) and metaVer or "1.0.0"
+AS.TEX_MINIMAP_ICON = "Interface\\AddOns\\" .. ADDON_NAME .. "\\Media\\MinimapIcon"
+AS.TEX_GLOBE_ICON = "Interface\\AddOns\\" .. ADDON_NAME .. "\\Media\\GlobeCoin"
 AS.MAX_AGE_SECONDS = 6 * 3600
 AS.FRAME_BUDGET_MS = 3.0
 local profFn = rawget(_G, "debugprofilestop")
@@ -150,11 +152,17 @@ AS.ahClosedAt = 0
 AS.defaults = {
     settings = {
         mode = "auto",        -- "auto" (BNet->Realm->Guild) | "bnet" | "guild" | "off"
+        showMinimap = true,
+        minimap = { hide = false },
+        showAHBadge = true,
+        preciseTooltipAge = true,
+        chatSyncAlerts = false,
         debug = false,
         uiPos = nil,          -- { point, relPoint, x, y }
         uiSize = nil,         -- { w, h }
         uiScale = 1.0,        -- 0.70..1.50
     },
+    seenWelcome100 = false,
     muted = {},
     metricsByMarket = {},
 }
@@ -299,6 +307,31 @@ function AS:FullScanBaselineAt()
         items = ls.items or 0
     end
     return best, isOwn, items
+end
+
+-- Unified Database Validity state shared by AH badge, top UI ribbon pill, minimap button, and KPI card.
+function AS:DatabaseValidityInfo()
+    local baseTs, isOwn, baseItems = self:FullScanBaselineAt()
+    local curMode = (self.db and self.db.settings and self.db.settings.mode) or "auto"
+    local t = time()
+    if self:IsNeutralAH() then
+        return "paused", 1.0, 0.72, 0.25, "EzSync: Paused (Neutral AH)", "Paused", "Neutral Auction House", baseTs, isOwn, baseItems
+    elseif curMode == "off" then
+        return "off", 0.60, 0.58, 0.54, "EzSync: Off", "Off", "Sharing turned off", baseTs, isOwn, baseItems
+    elseif baseTs and (t - baseTs) < 7200 then
+        local age = AS.FmtPreciseAge(baseTs) or "just now"
+        local src = isOwn and "Your scan" or "Synced"
+        return "fresh", 0.34, 0.92, 0.54, "EzSync DB: " .. age, "Fresh", age .. " (" .. src .. ")", baseTs, isOwn, baseItems
+    elseif baseTs and (t - baseTs) <= AS.MAX_AGE_SECONDS then
+        local age = AS.FmtPreciseAge(baseTs) or AS.RelAge(baseTs, true)
+        local src = isOwn and "Your scan" or "Synced"
+        return "aging", 1.0, 0.80, 0.28, "EzSync DB: " .. age, "Aging", age .. " (" .. src .. ")", baseTs, isOwn, baseItems
+    elseif baseTs then
+        local age = AS.RelAge(baseTs, true)
+        local src = isOwn and "Your scan" or "Synced"
+        return "stale", 1.0, 0.48, 0.34, "EzSync DB: " .. age, "Stale", age .. " (" .. src .. ")", baseTs, isOwn, baseItems
+    end
+    return "none", 1.0, 0.48, 0.34, "EzSync DB: No scan", "No Scan", "Run scan or sync", nil, false, 0
 end
 
 ---------------------------------------------------------------------------
@@ -707,6 +740,20 @@ SlashCmdList.AUCTIONATOREZSYNC = function(msg)
         return
     end
 
+    if cmd == "options" or cmd == "config" or cmd == "settings" then
+        if AS.UI and AS.UI.OpenOptions then
+            AS.UI:OpenOptions()
+        end
+        return
+    end
+
+    if cmd == "help" or cmd == "guide" or cmd == "walkthrough" then
+        if AS.UI and AS.UI.ShowWelcome then
+            AS.UI:ShowWelcome(true)
+        end
+        return
+    end
+
     if cmd == "scale" then
         local num = tonumber(arg)
         if num and num >= 0.7 and num <= 1.5 then
@@ -742,9 +789,13 @@ SlashCmdList.AUCTIONATOREZSYNC = function(msg)
     elseif cmd == "share" then
         if arg == "realm" then arg = "auto" end
         if arg == "auto" or arg == "bnet" or arg == "guild" or arg == "off" then
-            AS.db.settings.mode = arg
+            if AS.UI and AS.UI.SetSyncMode then
+                AS.UI:SetSyncMode(arg)
+            else
+                AS.db.settings.mode = arg
+                AS:Fire("SETTINGS_CHANGED")
+            end
             AS:LogFeed("Share mode set to " .. arg, "info")
-            AS:Fire("SETTINGS_CHANGED")
         else
             AS:Print("Usage: /ezsync share [auto|bnet|guild|off]")
         end
@@ -774,6 +825,6 @@ SlashCmdList.AUCTIONATOREZSYNC = function(msg)
         AS.db.settings.debug = not AS.db.settings.debug
         AS:Print("Debug " .. (AS.db.settings.debug and "on" or "off"))
     else
-        AS:Print("Commands: /ezsync | map | live | kpi | scale <0.7-1.5> | resetui | status | share [auto|bnet|guild|off] | sync | push | export | debug")
+        AS:Print("Commands: /ezsync | map | live | kpi | options | help | resetui | status | share [auto|bnet|guild|off] | sync | push | export | debug")
     end
 end

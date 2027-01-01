@@ -1,5 +1,26 @@
 # Changelog
 
+## v1.0.0
+
+### New Features
+- **Added a standard draggable Minimap button:** Check database freshness at a glance with a live status dot, left-click to open `/aez`, shift-click to pull missing prices right away, or right-click to open Options – built on standard minimap button support so it works cleanly with minimap button managers.
+- **Added native Blizzard AddOns Options (`Escape -> Options -> AddOns -> Auctionator EzSync`):** Toggle the minimap button, Auction House status pill, exact tooltip price ages, sync network mode, full-scan chat alerts, and debug logging in one place, plus a new top-right cogwheel button inside `/aez` that opens it directly.
+- **Added a one-time 3-step welcome walkthrough:** New and upgrading players get a short guided tour of the addon, its database freshness indicators, and the minimap button (which you can keep or hide right away, and re-open anytime via the `?` button or `/aez help`).
+- **Added a live Database Validity pill to the `/aez` top bar and upgraded Price Stats:** See your database health (*Fresh*, *Aging*, or *Stale*), 2-hour fresh price coverage bar, and synced totals anywhere in the world – matching the Auction House pill.
+
+### Improvements
+- **Improved the 3D Sync Globe:** Replaced the center icon with the Auctionator EzSync scales coin, removed the rotating brass cage bars for a clearer view, gave each online ally a stable spot and a session-locked glowing star color with matching colored connection lines, and added subtle constellation lines between nearby allies.
+- **Improved Full Scan syncing mid-transfer:** Starting or finishing a local Full Scan now automatically tells online allies to stop sending older queued price packets for your previous request, preventing wasted traffic and stale overwrites (and automatically resumes syncing if your Full Scan is cancelled or fails).
+- **Improved the `/aez` toolbar:** Replaced the `- / +` scale buttons with the Options cogwheel and `?` guide button (you can still resize by dragging the bottom-right corner or with `/ezsync scale`).
+
+### Bug Fixes
+- **Fixed a bug where** players on the Sync Globe could jump or swap places whenever heartbeats or new price packets arrived.
+- **Fixed a bug where** older queued sync bursts could keep arriving after you finished a fresher Full Scan, or where an unrelated player on the hidden channel could cancel someone else's active sync request.
+- **Fixed a bug where** changing the sync network mode from the `/aez` toolbar or `/ezsync share` could drift out of sync with the Blizzard Options dropdown.
+
+### Update Notes
+- Run `/reload` (or restart World of Warcraft) after updating so the new minimap button, Blizzard Options panel, Sync Globe refresh, and welcome guide load cleanly.
+
 ## v0.8.3
 
 ### New Features

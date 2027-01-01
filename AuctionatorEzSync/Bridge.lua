@@ -19,6 +19,7 @@ local Bridge = {
     tooltipHooked = false,
     eventBusHooked = false,
     fullScanActive = false,
+    abortedSyncOnScan = false,
     overridesHydrated = false,
 }
 AS.Bridge = Bridge
@@ -233,6 +234,10 @@ local function processScanBody(itemIndexes, isExplicitFull)
         Bridge.lastScanFinishedAt = now()
         local m = AS:Metrics()
         if m and isFull then
+            if AS.Transport and AS.Transport.AbortActiveSync then
+                AS.Transport:AbortActiveSync("fullscan_done")
+            end
+            Bridge.abortedSyncOnScan = false
             Bridge.sessionScans = Bridge.sessionScans + 1
             m.localFullScans = (m.localFullScans or 0) + 1
             m.lastLocalScanAt = scanTs
@@ -356,7 +361,8 @@ function Bridge:AttachTooltipHook()
 
     local origAddAge = tt.AddAuctionAgeTip
     tt.AddAuctionAgeTip = function(tooltipFrame, auctionAge, auctionPrice, showUnknown)
-        if (auctionAge == 0 or auctionAge == 1) and activeTooltipDBKey and tooltipFrame and tooltipFrame.AddDoubleLine then
+        local ezPrecise = not (AS.db and AS.db.settings and AS.db.settings.preciseTooltipAge == false)
+        if ezPrecise and (auctionAge == 0 or auctionAge == 1) and activeTooltipDBKey and tooltipFrame and tooltipFrame.AddDoubleLine then
             local cfg = Auc.Config
             local enabled = true
             if type(cfg) == "table" and type(cfg.Get) == "function" and type(cfg.Options) == "table" and cfg.Options.AUCTION_AGE_TOOLTIPS then
@@ -414,10 +420,23 @@ function Bridge:AttachEventBusHook()
         ReceiveEvent = function(_, eventName)
             if startEvents[eventName] then
                 Bridge.fullScanActive = true
+                if not AS:IsNeutralAH() and AS.Transport and AS.Transport.AbortActiveSync then
+                    Bridge.abortedSyncOnScan = AS.Transport:AbortActiveSync("fullscan_start") or false
+                end
             elseif failEvents[eventName] then
                 Bridge.fullScanActive = false
+                if Bridge.abortedSyncOnScan then
+                    Bridge.abortedSyncOnScan = false
+                    if AS.Transport and AS.Transport.SchedulePeerSync then
+                        AS.Transport:SchedulePeerSync(nil, 5.0)
+                    end
+                end
             elseif completeEvents[eventName] then
                 Bridge.fullScanActive = false
+                Bridge.abortedSyncOnScan = false
+                if not AS:IsNeutralAH() and AS.Transport and AS.Transport.AbortActiveSync then
+                    AS.Transport:AbortActiveSync("fullscan_complete")
+                end
                 if AS.HasAsyncJob and AS:HasAsyncJob("scan") then return end
                 local m = AS:Metrics()
                 if m and not AS:IsNeutralAH() then
@@ -645,6 +664,9 @@ function Bridge:ApplyPeerRecords(sender, records, opts)
         return 0
     end
     local skipCheck = type(opts) == "table" and opts.trusted == true
+    if self.fullScanActive and not skipCheck then
+        return 0
+    end
     local Auc = AS.GetAuctionator()
     local adb = Auc and Auc.Database
     if not adb or type(adb.SetPrice) ~= "function" then
@@ -659,7 +681,10 @@ function Bridge:ApplyPeerRecords(sender, records, opts)
     local todayDay = getScanDay(t)
     local todayStr = todayDay and tostring(todayDay) or nil
     local m = AS:Metrics()
-    local baseTs = m and math.max(m.lastLocalScanAt or 0, m.dbBaselineTs or 0) or 0
+    local ownScanTs = (m and m.lastLocalScanAt) or 0
+    local ownScanRecent = (not skipCheck) and ownScanTs > 0 and ownScanTs <= t and (t - ownScanTs) <= 900
+    local ownScanFloorTs = ownScanRecent and (math.floor(ownScanTs / 60) * 60) or 0
+    local baseTs = m and math.max(ownScanTs, m.dbBaselineTs or 0) or 0
     local baseOwn = (m and m.dbBaselineOwn) or ((m and (m.lastLocalScanAt or 0) >= baseTs and (m.lastLocalScanAt or 0) > 0) or false)
     local baseValid = baseTs > 0 and baseTs <= t and (t - baseTs) <= maxAge
     local baseDay = baseValid and getScanDay(baseTs) or nil
@@ -677,7 +702,10 @@ function Bridge:ApplyPeerRecords(sender, records, opts)
                 local dbKey = Codec.FormatDBKey(r.id, r.keyKind or 0, r.keyExtra)
                 local meta = self.localMeta[dbKey]
                 local accept = true
-                if meta then
+                if ownScanRecent and ts < ownScanFloorTs then
+                    -- Reject pre-scan prices (including sold-out items absent from our fresh Full Scan).
+                    accept = false
+                elseif meta then
                     if meta.own and ts <= (meta.ts + OWN_GRACE_SECONDS) then
                         accept = false
                     elseif not meta.own and ts <= meta.ts then
@@ -845,6 +873,11 @@ function Bridge:ApplyPeerRecords(sender, records, opts)
                     end
                     if updated then
                         if AS.Transport and AS.Transport.InvalidateDigest then AS.Transport:InvalidateDigest() end
+                        if AS.db and AS.db.settings and AS.db.settings.chatSyncAlerts == true then
+                            local ageLbl = AS.FmtPreciseAge(m.dbBaselineTs) or "just now"
+                            local cntLbl = AS.FmtCount((m.dbBaselineItems and m.dbBaselineItems > 0) and m.dbBaselineItems or b.applied)
+                            AS:Print(string.format("Database refreshed via ally sync (%s items, scanned %s).", cntLbl, ageLbl))
+                        end
                         AS:Fire("STATS_UPDATED")
                     end
                 end
@@ -869,6 +902,37 @@ function Bridge:ApplyPeerRecords(sender, records, opts)
         AS:Fire("STATS_UPDATED")
     end
     return applied
+end
+
+---------------------------------------------------------------------------
+-- Suffix name helper for Price Stats display
+---------------------------------------------------------------------------
+local bridgeSuffixMap = nil
+local bridgeSuffixCount = 0
+
+function Bridge:ResolveSuffixName(index)
+    if type(index) ~= "number" then return nil end
+    local Auc = AS.GetAuctionator()
+    local utils = Auc and Auc.Utilities
+    if utils and type(utils.SuffixesToLabel) == "table" then
+        if not bridgeSuffixMap or bridgeSuffixCount == 0 then
+            bridgeSuffixMap = {}
+            bridgeSuffixCount = 0
+            for suf, idx in pairs(utils.SuffixesToLabel) do
+                if type(suf) == "string" and suf ~= "" and type(idx) == "number" then
+                    bridgeSuffixMap[idx] = suf
+                    bridgeSuffixCount = bridgeSuffixCount + 1
+                end
+            end
+        end
+        if bridgeSuffixMap and bridgeSuffixMap[index] then
+            return bridgeSuffixMap[index]
+        end
+    end
+    if utils and type(utils.SuffixLabels) == "table" and type(utils.SuffixLabels[index]) == "string" then
+        return utils.SuffixLabels[index]
+    end
+    return nil
 end
 
 local function ensureAttached()

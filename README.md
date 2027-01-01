@@ -1,10 +1,10 @@
 ![Auctionator EzSync Banner](assets/curseforge-banner.png)
 
-# Auctionator EzSync (Beta)
+# Auctionator EzSync
 
 Auctionator EzSync shares live Auctionator Auction House prices between players on **WoW: Forever** (`Interface: 16001, 16002`). When one person scans the AH or checks an item, everyone else using the addon gets those prices written directly into their own Auctionator database in the background.
 
-This is an **active beta** built for testing with friends and guildmates. It requires **[Auctionator](https://www.curseforge.com/wow/addons/auctionator)**.
+Requires **[Auctionator](https://www.curseforge.com/wow/addons/auctionator)** (`v1.0.0`).
 
 ![How Auctionator EzSync Works](assets/cf-how-it-works.png)
 
@@ -29,10 +29,11 @@ All packets stay inside documented Blizzard addon APIs (`C_BattleNet.SendGameDat
 - **High-density `P4` packing:** Groups WoW: Forever random-enchant gear (`gr:<id>:<suffix>`) by base item ID, adapts bit width per packet, and uses 8-bit escaping with silent Base91 fallback if a channel strips high bytes.
 - **Delta-only updates:** Rescans only broadcast items that actually moved more than 2%.
 - **Safety guards:** Pauses automatically at the neutral Blackwater AH (Booty Bay, Gadgetzan, Everlook), checks suspicious 4x price outliers for agreement between two distinct senders before accepting them, mutes repeat bad senders for 24 hours, and drops to half speed below 20 FPS.
-- **UI (`/ezsync`):** Movable, resizable, and scalable window with three tabs:
-  - **Sync Globe:** A lightweight rotating 3D globe showing online allies (capped at 20 Hz so it stays cheap to draw). Drag to spin, click an ally to sync.
+- **UI (`/aez` or `/ezsync`):** Movable, resizable, and scalable window with a live Database Validity pill, Options cogwheel, `?` guide button, and three tabs:
+  - **Sync Globe:** A lightweight rotating 3D globe with the Auctionator EzSync scales coin at the center, session-locked glowing star nodes and matching colored lines for each online ally, and subtle constellation links (capped at 20 Hz). Drag to spin, click an ally to sync.
   - **Live Activity:** Online peers, queue progress bar, and live activity log.
-  - **Price Stats:** Lifetime sent/received totals, last scan and recent sync summaries, and recent incoming prices with coin icons.
+  - **Price Stats:** Database health, fresh 2-hour price coverage bar, lifetime sent/received totals, latest full scan and recent sync summaries, and recent incoming prices with coin icons.
+- **Minimap button & native Blizzard Options:** Standard draggable minimap button (LibDBIcon-compatible) with a live freshness status dot, plus full settings under `Escape -> Options -> AddOns -> Auctionator EzSync` (minimap toggle, AH status pill, exact tooltip price age, sync network mode, full-scan chat alerts, and debug logging).
 - **Backup export/import:** Clipboard `!AEZ1:` snapshot export with checksum for sharing prices outside the game.
 
 ## Installation
@@ -44,20 +45,17 @@ All packets stay inside documented Blizzard addon APIs (`C_BattleNet.SendGameDat
 
 ## Commands
 
-- `/ezsync` - Toggle the window.
-- `/ezsync share auto|bnet|guild|off` - Switch priority mode (`auto` is default).
-- `/ezsync sync` - Ask online allies for newer prices.
-- `/ezsync push` - Broadcast today's scanned prices manually.
-- `/ezsync export` - Open the `!AEZ1:` snapshot export/import box.
-- `/ezsync status` - Print current mode, channel, encoding, and counters.
-- `/ezsync scale <0.7-1.5>` / `/ezsync resetui` - Adjust or reset window layout.
+- `/ezsync` (or `/aez`) – Toggle the window.
+- `/ezsync options` – Open the native Blizzard AddOns Options panel.
+- `/ezsync help` – Re-open the 3-step welcome walkthrough.
+- `/ezsync share auto|bnet|guild|off` – Switch priority mode (`auto` is default).
+- `/ezsync sync` – Pull missing prices from online allies now.
+- `/ezsync push` – Broadcast today's scanned prices manually.
+- `/ezsync export` – Open the `!AEZ1:` snapshot export/import box.
+- `/ezsync status` – Print current mode, channel, encoding, and counters.
+- `/ezsync scale <0.7–1.5>` / `/ezsync resetui` – Adjust or reset window layout.
 
-## Beta status and feedback
-
-Things I specifically want feedback on during beta:
-- Live disconnect behavior under `780 B/s` burst pacing on WoW: Forever.
-- Whether `C_BattleNet.SendGameData` accepts 8-bit payloads on your client (it falls back to Base91 automatically if not).
-- Price accuracy and sync timing across 3+ simultaneous allies.
+## Feedback and issues
 
 Open an issue on GitHub with your `/ezsync status` output if something breaks or looks off.
 

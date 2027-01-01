@@ -9,7 +9,7 @@ from pathlib import Path
 import lupa.lua51 as lupa
 
 ADDON_DIR = Path(__file__).resolve().parent.parent / "AuctionatorEzSync"
-LUA_FILES = ["Core.lua", "Codec.lua", "Bridge.lua", "Transport.lua", "MapUI.lua", "UI.lua"]
+LUA_FILES = ["Core.lua", "Codec.lua", "Bridge.lua", "Transport.lua", "MapUI.lua", "UI.lua", "Options.lua"]
 WOW_FORBIDDEN_8BIT = {0x00, 0x0A, 0x0D, 0x25, 0x7C}
 
 
@@ -114,7 +114,13 @@ def make_peer(
         w.SetMaxResize = noop
         w.SetClampedToScreen = noop
         w.EnableMouse = noop
+        w.EnableMouseWheel = noop
+        w.RegisterForClicks = noop
         w.RegisterForDrag = noop
+        w.ClearFocus = noop
+        w.HasFocus = lambda _self: True
+        w.GetStringWidth = lambda _self: float(len(text_val["v"]) * 6)
+        w.SetRotation = noop
         w.StartMoving = noop
         w.StartSizing = noop
         w.StopMovingOrSizing = noop
@@ -383,6 +389,42 @@ def make_peer(
             local n = 0
             for _ in pairs(self.db) do n = n + 1 end
             return n
+        end
+    """)
+
+    # Minimal default LibStub + LibDataBroker-1.1 + LibDBIcon-1.0 stub (matches bundled Libs/ path)
+    lua.execute("""
+        do
+            local defaultLDBObjects = {}
+            local defaultLDBButtons = {}
+            local defaultLDB = {
+                NewDataObject = function(_s, objName, obj)
+                    defaultLDBObjects[objName] = obj
+                    return obj
+                end,
+            }
+            local defaultLDBIcon = {
+                Register = function(_s, objName, _obj, db)
+                    local b = CreateFrame("Button", "LibDBIcon10_" .. tostring(objName), UIParent)
+                    if db and db.hide then b:Hide() else b:Show() end
+                    defaultLDBButtons[objName] = b
+                end,
+                IsRegistered = function(_s, objName) return defaultLDBButtons[objName] ~= nil end,
+                GetMinimapButton = function(_s, objName) return defaultLDBButtons[objName] end,
+                Show = function(_s, objName)
+                    local b = defaultLDBButtons[objName]
+                    if b then b:Show() end
+                end,
+                Hide = function(_s, objName)
+                    local b = defaultLDBButtons[objName]
+                    if b then b:Hide() end
+                end,
+            }
+            LibStub = function(libName, _silent)
+                if libName == "LibDataBroker-1.1" then return defaultLDB end
+                if libName == "LibDBIcon-1.0" then return defaultLDBIcon end
+                return nil
+            end
         end
     """)
 
@@ -2752,6 +2794,439 @@ def test_16_audit_v082_sync_hardening():
     print("  OK: All audit v0.8.2 + v0.8.3 F1/pill/midnight hardening checks verified!")
 
 
+def test_17_v100_ui_wisps_and_sync_abort():
+    print("[Test 17] v1.0.0 UI Overhaul (Minimap, 3-step Walkthrough, Native Options, Validity Pill, Pinned Wisps & X1 Sync Abort)...")
+    t_now = 1766600000
+
+    # 1) Mid-Sync Full Scan Abort (X1) + Post-Full-Scan Sold-Out Snapshot Floor + Silent applied==0 FX
+    chan_peers = {}
+
+    def chan_bus(sender_name, prefix, raw_bytes, dist, target):
+        for _pname, dst in chan_peers.items():
+            if dist == "CHANNEL" and prefix == "AucEzSync":
+                dst["deliver_bytes"](sender_name, prefix, raw_bytes, dist, target)
+
+    req = make_peer("Buyer", now_ts=t_now, channel_bus=chan_bus)
+    snd = make_peer("Helper", now_ts=t_now, channel_bus=chan_bus)
+    chan_peers["Buyer"] = req
+    chan_peers["Helper"] = snd
+
+    # Wire Auctionator FullScan EventBus on Buyer
+    req_g = req["lua"].globals()
+    req_g.Auctionator.EventBus = req["lua"].table()
+    req_g.Auctionator.FullScan = req["lua"].table(
+        Events=req["lua"].table(
+            ScanStart="full_scan_start",
+            ScanComplete="full_scan_complete",
+            ScanFailed="full_scan_failed",
+        )
+    )
+    req["lua"].execute("""
+        local listeners = {}
+        Auctionator.EventBus.Register = function(_self, obj, evs)
+            for _, ev in ipairs(evs) do
+                listeners[ev] = listeners[ev] or {}
+                table.insert(listeners[ev], obj)
+            end
+        end
+        _TriggerAucEvent = function(ev)
+            for _, l in ipairs(listeners[ev] or {}) do
+                l:ReceiveEvent(ev)
+            end
+        end
+    """)
+
+    for p in (req, snd):
+        p["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+        p["fire_event"]("PLAYER_LOGIN")
+        p["run_timers"](5.0)
+        p["ns"].Transport.activeEncoding = "8bit"
+
+    # Helper has 2,200 items scanned 45 minutes ago (including sold-out item #99999)
+    old_min = (t_now - 2700) // 60
+    helper_recs = [{"id": 50000 + i, "price": 1200 + i, "qty": 2, "min": old_min, "keyKind": 0, "keyExtra": None} for i in range(2199)]
+    helper_recs.append({"id": 99999, "price": 88888, "qty": 1, "min": old_min, "keyKind": 0, "keyExtra": None})
+    snd["ns"].Bridge.ApplyPeerRecords(snd["ns"].Bridge, "OldScan", to_lua_records(snd["lua"], helper_recs))
+    snd["ns"].Transport.SendPresence(snd["ns"].Transport, False)
+    snd["ns"].Transport.FlushAll(snd["ns"].Transport)
+
+    # Buyer sends S1 login sync request -> Helper queues ~21 P4 packets and only bursts the first 3
+    ok_s1, s1_rid = req["ns"].Transport.RequestSync(req["ns"].Transport)
+    assert ok_s1 and s1_rid
+    req["ns"].Transport.FlushAll(req["ns"].Transport)
+    snd["run_timers"](5.0)
+    qi_before = snd["ns"].Transport.QueueInfo(snd["ns"].Transport)
+    assert qi_before.queued >= 3, f"Expected Helper to still have >=3 queued S1 packets, got {qi_before.queued}"
+
+    # Now Buyer opens AH and starts a Full Scan mid-receive!
+    req["fire_event"]("AUCTION_HOUSE_SHOW")
+    req_g._TriggerAucEvent("full_scan_start")
+    req["ns"].Transport.FlushAll(req["ns"].Transport)
+
+    # Verify Buyer sent X1,<tag>,<s1_rid> and Helper immediately purged ALL remaining queued S1 reply packets!
+    x1_prefix = f"X1,{req['ns'].MarketTag(req['ns'])},{s1_rid},1".encode("latin-1")
+    assert any(m[1] == x1_prefix for m in req["state"]["sent_messages"]), "Buyer did not emit X1 abort on Full Scan start!"
+    qi_after = snd["ns"].Transport.QueueInfo(snd["ns"].Transport)
+    assert qi_after.queued == 0, f"Helper failed to abort queued S1 packets on X1! remaining={qi_after.queued}"
+
+    # Buyer completes Full Scan (items 50000..50100 at fresh prices, item #99999 is SOLD OUT / absent)
+    scan_input = req["lua"].table()
+    for i in range(100):
+        row = req["lua"].table(price=2500 + i, available=3)
+        scan_input[str(50000 + i)] = req["lua"].table_from([row])
+    req_g.Auctionator.Database.ProcessScan(req_g.Auctionator.Database, scan_input)
+    req["run_timers"](0.2)
+    req_g._TriggerAucEvent("full_scan_complete")
+
+    # Simulate a late in-flight stale packet from an older v0.8.x peer containing sold-out #99999 (45m old)
+    fx_popups = []
+    req_g._py_fx = lambda dir_, peer_, kind_, cnt_: fx_popups.append((str(dir_), str(kind_), int(cnt_ or 0)))
+    req["lua"].execute('AuctionatorEzSync:RegisterCallback("NET_FX", function(d, p, k, c) _py_fx(d, p or "", k or "", c or 0) end)')
+    stale_pkt, _ = snd["ns"].Codec.PackBitstreamP4(
+        to_lua_records(snd["lua"], [{"id": 99999, "price": 88888, "qty": 1, "min": old_min, "keyKind": 0, "keyExtra": None},
+                                    {"id": 50001, "price": 999, "qty": 1, "min": old_min, "keyKind": 0, "keyExtra": None}]),
+        req["ns"].MarketTag(req["ns"]), "old1", "8bit", 254
+    )
+    req["deliver_bytes"]("LegacyPeer", "AucEzSync", stale_pkt[1].encode("latin-1"), "CHANNEL", 5)
+    assert req["auc_db"]["99999"] is None, "Sold-out stale item #99999 leaked into DB after fresh local Full Scan!"
+    assert req["auc_db"]["50001"].m == 2501, f"Freshly scanned item 50001 overwritten! got {req['auc_db']['50001'].m}"
+    assert not any(d == "rx" and c > 0 for d, _k, c in fx_popups), f"applied==0 packet fired fake +N NET_FX: {fx_popups}"
+
+    # 2) Sync Globe Session-Pinned Wisps & Matching Player-Colored Leylines
+    gp = make_peer("Cartographer", now_ts=t_now)
+    gp["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    gp["fire_event"]("PLAYER_LOGIN")
+    gns = gp["ns"]
+    line_colors = {}
+    for idx_p, nm in enumerate(["Zara", "Alpha", "Mads", "Kel"]):
+        gns.Transport.peers[nm] = gp["lua"].table(
+            name=nm, version="1.0.0", enc="8bit", items=500, shared=10, lastSeen=t_now - idx_p * 10, via="channel"
+        )
+    gns.UI.Show(gns.UI)
+    for slot_i in range(1, 5):
+        seg1 = gns.MapUI.peerLinks[slot_i][1]
+        seg1.SetColorTexture = (lambda si: lambda _s, r, g, b, _a=1.0: line_colors.__setitem__(si, (round(float(r), 3), round(float(g), 3), round(float(b), 3))))(slot_i)
+    gns.MapUI.SyncPeers(gns.MapUI)
+    gns.MapUI.RenderSphere(gns.MapUI, 0)
+
+    initial_slots = {}
+    initial_colors = {}
+    for slot in range(1, 5):
+        nd = gns.MapUI.peerNodes[slot]
+        nm = nd._peer.name
+        initial_slots[slot] = nm
+        initial_colors[nm] = (round(float(nd._cr), 3), round(float(nd._cg), 3), round(float(nd._cb), 3))
+        assert line_colors[slot] == initial_colors[nm], (
+            f"Leyline color {line_colors[slot]} did not match player wisp color {initial_colors[nm]} for {nm}"
+        )
+    assert len(set(initial_colors.values())) == 4, f"Expected 4 distinct wisp colors, got {initial_colors}"
+
+    # Shuffle lastSeen violently as packets arrive -> slots & wisp colors MUST NOT move!
+    gns.Transport.peers["Kel"].lastSeen = t_now + 50
+    gns.Transport.peers["Mads"].lastSeen = t_now + 40
+    gns.Transport.peers["Zara"].lastSeen = t_now + 5
+    gns.MapUI.SyncPeers(gns.MapUI)
+    for slot in range(1, 5):
+        nd = gns.MapUI.peerNodes[slot]
+        nm = nd._peer.name
+        assert nm == initial_slots[slot], f"Peer jumped slots! slot {slot} was {initial_slots[slot]}, now {nm}"
+        cur_c = (round(float(nd._cr), 3), round(float(nd._cg), 3), round(float(nd._cb), 3))
+        assert cur_c == initial_colors[nm], f"Peer {nm} changed wisp color mid-session!"
+
+    # Expire Alpha offline -> released from sessionPeers
+    gp["state"]["now"] = t_now + 500
+    for nm in ("Zara", "Mads", "Kel"):
+        gns.Transport.peers[nm].lastSeen = t_now + 495
+    gns.MapUI.SyncPeers(gns.MapUI)
+    assert gns.MapUI.sessionPeers["Alpha"] is None, "Expired peer Alpha was not cleaned from sessionPeers!"
+
+    # 3) Minimap Button, 1-Time 3-Page Welcome Walkthrough (combat deferral), Native Blizzard Options & Cogwheel
+    up = make_peer("Adventurer", now_ts=t_now)
+    ug = up["lua"].globals()
+    ug.Minimap = ug.CreateFrame("Frame", "Minimap", ug.UIParent)
+    opened_cats = []
+    ug._py_open_cat = lambda cid: opened_cats.append(int(cid))
+    up["lua"].execute("""
+        Settings = {
+            RegisterVerticalLayoutCategory = function(name)
+                return { _name = name, GetID = function() return 4242 end }
+            end,
+            RegisterAddOnSetting = function(_cat, varName, varKey, tbl, _vtype, _lbl, defVal)
+                if tbl[varKey] == nil then tbl[varKey] = defVal end
+                local cbs = {}
+                return {
+                    _key = varKey,
+                    SetValueChangedCallback = function(_s, fn) table.insert(cbs, fn) end,
+                    SetValue = function(s, v)
+                        tbl[varKey] = v
+                        for _, fn in ipairs(cbs) do fn(s, v) end
+                    end,
+                    GetValue = function() return tbl[varKey] end,
+                }
+            end,
+            CreateCheckbox = function() end,
+            CreateDropdown = function() end,
+            CreateControlTextContainer = function()
+                local d = {}
+                return {
+                    Add = function(_s, v, l) table.insert(d, { value = v, label = l }) end,
+                    GetData = function() return d end,
+                }
+            end,
+            RegisterAddOnCategory = function() end,
+            OpenToCategory = function(id) _py_open_cat(id) end,
+        }
+    """)
+    up["state"]["in_combat"] = True
+    up["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    up["fire_event"]("PLAYER_LOGIN")
+    up["fire_event"]("PLAYER_ENTERING_WORLD")
+    up["run_timers"](3.0)
+    uns = up["ns"]
+    # Deferred while in combat
+    assert uns.UI.welcomeFrame is None or not uns.UI.welcomeFrame.IsShown(uns.UI.welcomeFrame), "Welcome modal popped during combat!"
+    # Leaving combat opens Step 1 of 3
+    up["state"]["in_combat"] = False
+    up["fire_event"]("PLAYER_REGEN_ENABLED")
+    wf = uns.UI.welcomeFrame
+    assert wf is not None and wf.IsShown(wf), "Welcome modal did not open after combat ended!"
+    assert "Thank You" in wf._heading.GetText(wf._heading) and "Full Scan" in wf._calloutBody.GetText(wf._calloutBody)
+    # Step 1 -> Step 2 -> Step 3 -> Hide Minimap Icon
+    wf._nextBtn.GetScript(wf._nextBtn, "OnClick")(wf._nextBtn)
+    assert "Step 2 of 3" in wf._stepLbl.GetText(wf._stepLbl)
+    wf._nextBtn.GetScript(wf._nextBtn, "OnClick")(wf._nextBtn)
+    assert "Step 3 of 3" in wf._stepLbl.GetText(wf._stepLbl)
+    assert uns.UI.minimapBtn is not None and uns.UI.minimapBtn.IsShown(uns.UI.minimapBtn) is True
+    wf._hideMiniBtn.GetScript(wf._hideMiniBtn, "OnClick")(wf._hideMiniBtn)
+    assert uns.db.seenWelcome100 is True and uns.db.settings.showMinimap is False
+    assert uns.UI.minimapBtn.IsShown(uns.UI.minimapBtn) is False
+
+    # Toolbar cleanup: scale +/- removed, Cogwheel opens native Blizzard Settings category 4242
+    uns.UI.Show(uns.UI)
+    assert uns.UI.frame._scaleLbl is None, "Scale +/- label should be removed from toolbar!"
+    assert uns.UI.frame._optBtn is not None
+    uns.UI.frame._optBtn.GetScript(uns.UI.frame._optBtn, "OnClick")(uns.UI.frame._optBtn)
+    assert opened_cats == [4242], f"Cogwheel did not open native Blizzard category 4242: {opened_cats}"
+    # Combat blocks OpenOptions cleanly
+    up["state"]["in_combat"] = True
+    assert uns.UI.OpenOptions(uns.UI) is False
+    up["state"]["in_combat"] = False
+
+    # 4) Top-Ribbon Recreated Validity Pill & Upgraded KPIs (Market Lookup removed cleanly)
+    um = uns.Metrics(uns)
+    um.dbBaselineTs = t_now - 1800  # 30m ago -> Fresh
+    um.dbBaselineOwn = False
+    um.dbBaselineItems = 8400
+    uns.UI.SelectTab(uns.UI, "kpi")
+    uns.UI.Refresh(uns.UI)
+    assert uns.UI.frame._validityPill._text.GetText(uns.UI.frame._validityPill._text) == "EzSync DB: 30m ago"
+    assert uns.UI.frame._kpiHealth._value.GetText(uns.UI.frame._kpiHealth._value) == "Fresh"
+    assert "30m ago (Synced)" in uns.UI.frame._kpiHealth._sub.GetText(uns.UI.frame._kpiHealth._sub)
+    assert uns.UI.frame._pageLookup is None and uns.UI.frame._tabBtns.lookup is None, (
+        "Market Lookup page and tab should be completely removed!"
+    )
+
+    # 5) LibDBIcon-1.0 + LibDataBroker-1.1 standard minimap registration path
+    lp = make_peer("BrokerTester", now_ts=t_now)
+    lg = lp["lua"].globals()
+    lp["lua"].execute("""
+        _ldb_calls = { registered = nil, shown = 0, hidden = 0, obj = nil, db = nil }
+        local ldbBtn = CreateFrame("Button", "LibDBIcon10_AuctionatorEzSync", UIParent)
+        local fakeLDB = {
+            NewDataObject = function(_s, name, obj)
+                _ldb_calls.objName = name
+                _ldb_calls.obj = obj
+                return obj
+            end,
+        }
+        local fakeIcon = {
+            Register = function(_s, name, obj, db)
+                _ldb_calls.registered = name
+                _ldb_calls.obj = obj
+                _ldb_calls.db = db
+            end,
+            IsRegistered = function(_s, name) return _ldb_calls.registered == name end,
+            GetMinimapButton = function(_s, _name) return ldbBtn end,
+            Show = function(_s, _name) _ldb_calls.shown = _ldb_calls.shown + 1; ldbBtn:Show() end,
+            Hide = function(_s, _name) _ldb_calls.hidden = _ldb_calls.hidden + 1; ldbBtn:Hide() end,
+        }
+        LibStub = function(name, _silent)
+            if name == "LibDataBroker-1.1" then return fakeLDB end
+            if name == "LibDBIcon-1.0" then return fakeIcon end
+            return nil
+        end
+    """)
+    lp["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    lp["fire_event"]("PLAYER_LOGIN")
+    lns = lp["ns"]
+    calls = lg._ldb_calls
+    assert calls.registered == "AuctionatorEzSync", f"Expected LibDBIcon register, got {calls.registered}"
+    assert calls.obj.type == "launcher" and "MinimapIcon" in str(calls.obj.icon)
+    assert lns.db.settings.minimap.hide is False
+    assert lns.UI.minimapBtn._dot is not None, "Expected validity status dot attached to LibDBIcon button!"
+    # OnTooltipShow must populate the passed tooltip WITHOUT calling SetOwner/Show on it
+    tt_events = []
+    fake_tt = lp["lua"].table(
+        SetOwner=lambda *_a: tt_events.append("SetOwner"),
+        Show=lambda *_a: tt_events.append("Show"),
+        AddLine=lambda _s, txt, *_a: tt_events.append(("Line", str(txt))),
+        AddDoubleLine=lambda _s, l, r, *_a: tt_events.append(("Double", str(l), str(r))),
+    )
+    calls.obj.OnTooltipShow(fake_tt)
+    assert "SetOwner" not in tt_events and "Show" not in tt_events, f"OnTooltipShow should not call SetOwner/Show: {tt_events}"
+    assert any(isinstance(e, tuple) and e[0] == "Double" and e[1] == "Full DB Scan:" for e in tt_events)
+    # Toggle visibility via SetMinimapShown keeps minimap.hide and LibDBIcon Hide/Show in sync
+    lns.UI.SetMinimapShown(lns.UI, False)
+    assert lns.db.settings.minimap.hide is True and calls.hidden >= 1
+    lns.UI.SetMinimapShown(lns.UI, True)
+    assert lns.db.settings.minimap.hide is False and calls.shown >= 1
+
+    print("  OK: X1 sync abort, pinned wisps + colored leylines, 3-step welcome, native Options, Validity Pill & LibDBIcon verified!")
+
+
+def test_18_audit_v100_hardening():
+    print("Test 18: v1.0.0 audit hardening (X1 sender auth, parallel slice abort, ScanFailed resume, F1 supersede, modeSetting sync, linkFlash prune)")
+    t_now = 1766490000
+
+    # #1 & #3a: Channel X1 ignores third-party spoofing and aborts parallel ranked slices (rid.."r0", rid.."r1") for real requester
+    p = make_peer("Sender", now_ts=t_now)
+    p["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    p["fire_event"]("PLAYER_LOGIN")
+    p["run_timers"](4.0)
+    ns = p["ns"]
+    tag = ns.MarketTag(ns)
+    ns.Transport.ClearQueue(ns.Transport)
+
+    # Bob registers ownership of rid "r_auth" via S1 (empty body still records requester even before async reply)
+    p["deliver_bytes"]("Bob", "AucEzSync", f"S1,{tag},r_auth,0,0".encode("latin-1"), "CHANNEL", 5)
+    ns.Transport.Enqueue(ns.Transport, f"P4,{tag},8,abc,r_auth,x", p["lua"].table(replyTo="r_auth"))
+    ns.Transport.Enqueue(ns.Transport, f"P4,{tag},8,abc,r_auth,y", p["lua"].table(replyTo="r_authr0"))
+    ns.Transport.Enqueue(ns.Transport, f"P4,{tag},8,abc,r_auth,z", p["lua"].table(replyTo="r_authr1"))
+    assert ns.Transport.QueueInfo(ns.Transport).queued == 3
+
+    # Griefer tries to cancel Bob's sync -> MUST be ignored!
+    p["deliver_bytes"]("Griefer", "AucEzSync", f"X1,{tag},r_auth,1".encode("latin-1"), "CHANNEL", 5)
+    assert ns.Transport.QueueInfo(ns.Transport).queued == 3, "Third-party X1 spoof dropped Bob's queued sync packets!"
+
+    # Bob (real requester) sends X1 -> drops base rid AND ranked slices r0/r1!
+    p["deliver_bytes"]("Bob", "AucEzSync", f"X1,{tag},r_auth,1".encode("latin-1"), "CHANNEL", 5)
+    assert ns.Transport.QueueInfo(ns.Transport).queued == 0, "Legitimate X1 did not drop base + parallel slice replies!"
+
+    # #3b: ScanFailed after ScanStart abort clears abortedSyncOnScan and schedules peer sync (emits S1)
+    p_sf = make_peer("Scanner", now_ts=t_now)
+    sg = p_sf["lua"].globals()
+    p_sf["lua"].execute("""
+        _sf_cb = nil
+        Auctionator.EventBus = {
+            Register = function(_self, listener, _events) _sf_cb = listener end,
+        }
+        Auctionator.FullScan = {
+            Events = {
+                ScanStart = "FS_START",
+                ScanComplete = "FS_COMPLETE",
+                ScanFailed = "FS_FAILED",
+            },
+        }
+    """)
+    p_sf["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    p_sf["fire_event"]("PLAYER_LOGIN")
+    p_sf["run_timers"](4.0)
+    sf_ns = p_sf["ns"]
+    sf_ns.Transport.peers["Ally"] = p_sf["lua"].table(name="Ally", version="1.0.0", enc="8bit", items=100, lastSeen=t_now)
+    ok_req, req_rid = sf_ns.Transport.RequestSync(sf_ns.Transport)
+    assert ok_req is True and req_rid is not None
+    p_sf["state"]["sent_messages"].clear()
+    sg._sf_cb.ReceiveEvent(sg._sf_cb, "FS_START")
+    assert sf_ns.Bridge.abortedSyncOnScan is True, "Expected abortedSyncOnScan=true after ScanStart aborted active sync!"
+    assert any(m[1].startswith(b"X1,") for m in p_sf["state"]["sent_messages"]), "Expected X1 broadcast on ScanStart!"
+    p_sf["state"]["sent_messages"].clear()
+    sg._sf_cb.ReceiveEvent(sg._sf_cb, "FS_FAILED")
+    assert sf_ns.Bridge.abortedSyncOnScan is False, "ScanFailed did not clear abortedSyncOnScan!"
+    p_sf["run_timers"](10.0)
+    assert any(m[1].startswith(b"S1,") for m in p_sf["state"]["sent_messages"]), "ScanFailed did not resume peer sync with S1!"
+
+    # #3c: Newer non-slice F1 supersedes stale S1 queue; slice-reply F1 does NOT
+    p_f1 = make_peer("Responder", now_ts=t_now)
+    p_f1["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    p_f1["fire_event"]("PLAYER_LOGIN")
+    p_f1["run_timers"](4.0)
+    f1_ns = p_f1["ns"]
+    f1_tag = f1_ns.MarketTag(f1_ns)
+    f1_ns.Metrics(f1_ns).dbBaselineTs = t_now - 3600
+    f1_ns.Transport.ClearQueue(f1_ns.Transport)
+    f1_ns.Transport.Enqueue(f1_ns.Transport, f"P4,{f1_tag},8,abc,r_old,x", p_f1["lua"].table(replyTo="r_old"))
+    newer_min = f1_ns.Codec.B36((t_now - 60) // 60)
+    cnt_36 = f1_ns.Codec.B36(500)
+    # Slice-reply F1 (rid ends in r0) must NOT cancel queued S1 replies
+    p_f1["deliver_bytes"]("Sibling", "AucEzSync", f"F1,{f1_tag},sib1r0,{newer_min},{cnt_36}".encode("latin-1"), "CHANNEL", 5)
+    assert f1_ns.Transport.QueueInfo(f1_ns.Transport).queued == 1, "Slice-reply F1 wrongly dropped queued S1 reply!"
+    # Non-slice F1 newer than myBaseTs + 60 MUST supersede queued S1 replies
+    p_f1["deliver_bytes"]("FreshPeer", "AucEzSync", f"F1,{f1_tag},fresh1,{newer_min},{cnt_36}".encode("latin-1"), "CHANNEL", 5)
+    assert f1_ns.Transport.QueueInfo(f1_ns.Transport).queued == 0, "Newer non-slice F1 did not supersede stale S1 queue!"
+
+    # #2: Changing mode via /aez toolbar button or /ezsync share updates Blizzard Options modeSetting
+    p_opt = make_peer("ModeSyncer", now_ts=t_now)
+    p_opt["lua"].execute("""
+        Settings = {
+            RegisterVerticalLayoutCategory = function(name)
+                return { _name = name, GetID = function() return 9001 end }
+            end,
+            RegisterAddOnSetting = function(_cat, _varName, varKey, tbl, _vtype, _lbl, defVal)
+                if tbl[varKey] == nil then tbl[varKey] = defVal end
+                local cbs = {}
+                return {
+                    SetValueChangedCallback = function(_s, fn) table.insert(cbs, fn) end,
+                    SetValue = function(s, v)
+                        tbl[varKey] = v
+                        for _, fn in ipairs(cbs) do fn(s, v) end
+                    end,
+                    GetValue = function() return tbl[varKey] end,
+                }
+            end,
+            CreateCheckbox = function() end,
+            CreateDropdown = function() end,
+            CreateControlTextContainer = function()
+                local d = {}
+                return {
+                    Add = function(_s, v, l) table.insert(d, { value = v, label = l }) end,
+                    GetData = function() return d end,
+                }
+            end,
+            RegisterAddOnCategory = function() end,
+        }
+    """)
+    p_opt["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    p_opt["fire_event"]("PLAYER_LOGIN")
+    o_ns = p_opt["ns"]
+    o_ns.UI.Show(o_ns.UI)
+    assert o_ns.UI.modeSetting is not None, "Expected UI.modeSetting to be saved during RegisterSettingsPanel!"
+    assert o_ns.UI.modeSetting.GetValue(o_ns.UI.modeSetting) == "auto"
+    g_btn = o_ns.UI.frame._modeBtns.guild
+    g_btn.GetScript(g_btn, "OnClick")(g_btn)
+    assert o_ns.db.settings.mode == "guild"
+    assert o_ns.UI.modeSetting.GetValue(o_ns.UI.modeSetting) == "guild", "Toolbar Guild click did not update modeSetting!"
+    p_opt["lua"].globals().SlashCmdList.AUCTIONATOREZSYNC("share bnet")
+    assert o_ns.db.settings.mode == "bnet"
+    assert o_ns.UI.modeSetting.GetValue(o_ns.UI.modeSetting) == "bnet", "/ezsync share bnet did not update modeSetting!"
+    assert o_ns.db.settings.minimapAngle is None, "Deprecated minimapAngle should be removed from defaults!"
+
+    # #6: MapUI.linkFlash pruned when peer expires offline
+    p_map = make_peer("FlashPruner", now_ts=t_now)
+    p_map["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    p_map["fire_event"]("PLAYER_LOGIN")
+    m_ns = p_map["ns"]
+    m_ns.Transport.peers["Alpha"] = p_map["lua"].table(name="Alpha", version="1.0.0", enc="8bit", items=100, lastSeen=t_now)
+    m_ns.UI.Show(m_ns.UI)
+    m_ns.MapUI.SyncPeers(m_ns.MapUI)
+    m_ns.MapUI.linkFlash["Alpha"] = p_map["lua"].table(t0=1000.0, dur=2.0, dir="rx", r=0.5, g=0.9, b=0.7)
+    p_map["state"]["now"] = t_now + 500
+    m_ns.MapUI.SyncPeers(m_ns.MapUI)
+    assert m_ns.MapUI.sessionPeers["Alpha"] is None
+    assert m_ns.MapUI.linkFlash["Alpha"] is None, "Expired peer Alpha was not pruned from MapUI.linkFlash!"
+
+    print("  OK: X1 auth + parallel slices, ScanFailed resume, F1 supersede, modeSetting sync & linkFlash prune verified!")
+
+
 def main():
     test_1_codec_fuzz()
     test_2_two_peer_process_scan_presence_and_kpi()
@@ -2769,7 +3244,9 @@ def main():
     test_14_preserve_real_ah_timestamps()
     test_15_tooltip_age_ah_badge_and_suffix_names()
     test_16_audit_v082_sync_hardening()
-    print("\nALL 16 TESTS PASSED.")
+    test_17_v100_ui_wisps_and_sync_abort()
+    test_18_audit_v100_hardening()
+    print("\nALL 18 TESTS PASSED.")
 
 
 if __name__ == "__main__":
