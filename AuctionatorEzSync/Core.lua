@@ -741,17 +741,6 @@ SlashCmdList.AUCTIONATOREZSYNC = function(msg)
         return
     end
 
-    if cmd == "lookup" or cmd == "search" or cmd == "find" then
-        if AS.UI and AS.UI.Show then
-            AS.UI:Show()
-            if AS.UI.SelectTab then AS.UI:SelectTab("lookup") end
-            if arg and arg ~= "" and AS.UI.SetLookupQuery then
-                AS.UI:SetLookupQuery(arg)
-            end
-        end
-        return
-    end
-
     if cmd == "options" or cmd == "config" or cmd == "settings" then
         if AS.UI and AS.UI.OpenOptions then
             AS.UI:OpenOptions()
@@ -833,6 +822,6 @@ SlashCmdList.AUCTIONATOREZSYNC = function(msg)
         AS.db.settings.debug = not AS.db.settings.debug
         AS:Print("Debug " .. (AS.db.settings.debug and "on" or "off"))
     else
-        AS:Print("Commands: /ezsync | map | live | kpi | lookup [item] | options | help | resetui | status | share [auto|bnet|guild|off] | sync | push | export | debug")
+        AS:Print("Commands: /ezsync | map | live | kpi | options | help | resetui | status | share [auto|bnet|guild|off] | sync | push | export | debug")
     end
 end

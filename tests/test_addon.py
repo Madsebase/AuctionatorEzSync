@@ -2758,8 +2758,8 @@ def test_16_audit_v082_sync_hardening():
     print("  OK: All audit v0.8.2 + v0.8.3 F1/pill/midnight hardening checks verified!")
 
 
-def test_17_v100_ui_lookup_wisps_and_sync_abort():
-    print("[Test 17] v1.0.0 UI Overhaul (Minimap, 3-step Walkthrough, Native Options, Validity Pill, Market Lookup, Pinned Wisps & X1 Sync Abort)...")
+def test_17_v100_ui_wisps_and_sync_abort():
+    print("[Test 17] v1.0.0 UI Overhaul (Minimap, 3-step Walkthrough, Native Options, Validity Pill, Pinned Wisps & X1 Sync Abort)...")
     t_now = 1766600000
 
     # 1) Mid-Sync Full Scan Abort (X1) + Post-Full-Scan Sold-Out Snapshot Floor + Silent applied==0 FX
@@ -2976,7 +2976,7 @@ def test_17_v100_ui_lookup_wisps_and_sync_abort():
     assert uns.UI.OpenOptions(uns.UI) is False
     up["state"]["in_combat"] = False
 
-    # 4) Top-Ribbon Recreated Validity Pill, Upgraded KPIs & 4th Tab Market Lookup (Neutral VS 7D + History)
+    # 4) Top-Ribbon Recreated Validity Pill & Upgraded KPIs (Market Lookup removed cleanly)
     um = uns.Metrics(uns)
     um.dbBaselineTs = t_now - 1800  # 30m ago -> Fresh
     um.dbBaselineOwn = False
@@ -2986,100 +2986,9 @@ def test_17_v100_ui_lookup_wisps_and_sync_abort():
     assert uns.UI.frame._validityPill._text.GetText(uns.UI.frame._validityPill._text) == "EzSync DB: 30m ago"
     assert uns.UI.frame._kpiHealth._value.GetText(uns.UI.frame._kpiHealth._value) == "Fresh"
     assert "30m ago (Synced)" in uns.UI.frame._kpiHealth._sub.GetText(uns.UI.frame._kpiHealth._sub)
-
-    # Seed items with multi-day history for Market Lookup (one +25% above 7d avg, one -20% below 7d avg)
-    ug.C_Item = up["lua"].table(
-        GetItemInfo=lambda iid: (
-            ("Black Lotus", "|cffa335ee|Hitem:13468::::::::60:::::::|h[Black Lotus]|h|r", 4, 60, 60, "Trade Goods", "Herb", 20, "", 134200)
-            if int(iid) == 13468 else
-            ("Arcanite Bar", "|cff1eff00|Hitem:12360::::::::60:::::::|h[Arcanite Bar]|h|r", 2, 60, 60, "Trade Goods", "Metal", 20, "", 134459)
-            if int(iid) == 12360 else None
-        )
+    assert uns.UI.frame._pageLookup is None and uns.UI.frame._tabBtns.lookup is None, (
+        "Market Lookup page and tab should be completely removed!"
     )
-    up["auc_db"]["13468"] = up["lua"].table(
-        m=500000,
-        h=up["lua"].table(**{"10": 500000, "9": 420000, "8": 380000}),
-        l=up["lua"].table(**{"10": 470000, "9": 400000, "8": 360000}),
-        a=up["lua"].table(**{"10": 14, "9": 9, "8": 11}),
-    )
-    up["auc_db"]["12360"] = up["lua"].table(
-        m=240000,
-        h=up["lua"].table(**{"10": 250000, "9": 310000}),
-        l=up["lua"].table(**{"10": 240000, "9": 290000}),
-        a=up["lua"].table(**{"10": 32, "9": 21}),
-    )
-    up["lua"].execute("""
-        Auctionator.Database.GetMeanPrice = function(_self, dbKey, _days)
-            if dbKey == "13468" then return 400000 end -- 50g vs 40g = +25%
-            if dbKey == "12360" then return 300000 end -- 24g vs 30g = -20%
-            return nil
-        end
-        Auctionator.Database.GetPriceAge = function(_self, _dbKey) return 0 end
-        Auctionator.Database.GetPriceHistory = function(_self, dbKey)
-            if dbKey == "13468" then
-                return {
-                    { date = "Today", rawDay = 1, minSeen = 470000, maxSeen = 500000, available = 14 },
-                    { date = "Tuesday, December 31", rawDay = 0, minSeen = 400000, maxSeen = 420000, available = 9 },
-                    { date = "Wednesday, December 30", rawDay = -1, minSeen = 360000, maxSeen = 380000, available = 11 },
-                    { date = "Monday, December 28", minSeen = 350000, maxSeen = 370000, available = 7 },
-                }
-            end
-            return {}
-        end
-    """)
-    import datetime as _dt
-    ug.date = lambda fmt, ts=None: _dt.datetime.fromtimestamp(int(ts if ts is not None else t_now), _dt.timezone.utc).strftime(str(fmt))
-
-    uns.UI.SelectTab(uns.UI, "lookup")
-    # Empty state: no auto-populated rows when not searching
-    assert len(uns.UI.lookupResults) == 0, f"Empty lookup tab should show 0 rows, got {len(uns.UI.lookupResults)}"
-    assert uns.UI.frame._lookupEmptyTitle.IsShown(uns.UI.frame._lookupEmptyTitle) is True
-    assert uns.UI.frame._lookupCountLbl.GetText(uns.UI.frame._lookupCountLbl) == ""
-    assert uns.UI.lookupRows[1].IsShown(uns.UI.lookupRows[1]) is False
-
-    # Autocomplete suggestions dropdown on partial query ("bla" -> "Black Lotus")
-    uns.Bridge.EnsureSearchIndexAsync(uns.Bridge)
-    sugs = uns.Bridge.GetLookupSuggestions(uns.Bridge, "bla", 8)
-    assert len(sugs) == 1 and sugs[1].displayName == "Black Lotus", f"Bad suggestions for 'bla': {len(sugs)}"
-    uns.UI.UpdateSuggestions(uns.UI, "bla")
-    assert uns.UI.frame._suggestFrame.IsShown(uns.UI.frame._suggestFrame) is True
-    # Apply suggestion -> populates edit box, hides dropdown, loads results & history
-    uns.UI.ApplySuggestion(uns.UI, sugs[1])
-    assert uns.UI.frame._suggestFrame.IsShown(uns.UI.frame._suggestFrame) is False
-    assert uns.UI.frame._lookupEdit.GetText(uns.UI.frame._lookupEdit) == "Black Lotus"
-    assert len(uns.UI.lookupResults) == 1, f"Expected 1 lookup match for Black Lotus, got {len(uns.UI.lookupResults)}"
-    assert uns.UI.frame._lookupEmptyTitle.IsShown(uns.UI.frame._lookupEmptyTitle) is False
-    assert uns.UI.frame._lookupCountLbl.GetText(uns.UI.frame._lookupCountLbl) == "1 match"
-    assert uns.UI.lookupSearching is False
-
-    # STATS_UPDATED must NOT trigger background re-search or flash "Searching..."
-    uns.UI.lookupSearchSeq = 777
-    uns.Fire(uns, "STATS_UPDATED")
-    assert uns.UI.lookupSearchSeq == 777, "STATS_UPDATED wrongly re-triggered Market Lookup search!"
-    assert uns.UI.frame._lookupCountLbl.GetText(uns.UI.frame._lookupCountLbl) == "1 match"
-
-    vs7_lotus = uns.UI.lookupRows[1]._vs7.GetText(uns.UI.lookupRows[1]._vs7)
-    assert vs7_lotus == "+25%" and "|cff" not in vs7_lotus, f"Expected neutral '+25%' without color codes, got '{vs7_lotus}'"
-    assert uns.UI.histRows[1].IsShown(uns.UI.histRows[1]) is True
-    assert uns.UI.histRows[1]._date.GetText(uns.UI.histRows[1]._date) == "Today", (
-        f"Expected 'Today', got '{uns.UI.histRows[1]._date.GetText(uns.UI.histRows[1]._date)}'"
-    )
-    assert uns.UI.histRows[2]._date.GetText(uns.UI.histRows[2]._date) == "Yesterday", (
-        f"Expected 'Yesterday', got '{uns.UI.histRows[2]._date.GetText(uns.UI.histRows[2]._date)}'"
-    )
-    expected_d3 = _dt.datetime.fromtimestamp(int((t_now - 86400) - 86400), _dt.timezone.utc).strftime("%d %b")
-    assert uns.UI.histRows[3]._date.GetText(uns.UI.histRows[3]._date) == expected_d3, (
-        f"Expected '{expected_d3}', got '{uns.UI.histRows[3]._date.GetText(uns.UI.histRows[3]._date)}'"
-    )
-    assert uns.UI.histRows[4]._date.GetText(uns.UI.histRows[4]._date) == "Dec 28", (
-        f"Expected 'Dec 28' for stripped weekday string, got '{uns.UI.histRows[4]._date.GetText(uns.UI.histRows[4]._date)}'"
-    )
-    assert uns.UI.histRows[1]._qty.GetText(uns.UI.histRows[1]._qty) == "x14"
-
-    # Also test falling item (-20%) is strictly neutral (no color codes) via /aez lookup slash command
-    ug.SlashCmdList.AUCTIONATOREZSYNC("lookup arcanite")
-    vs7_arc = uns.UI.lookupRows[1]._vs7.GetText(uns.UI.lookupRows[1]._vs7)
-    assert vs7_arc == "-20%" and "|cff" not in vs7_arc, f"Expected neutral '-20%' without color codes, got '{vs7_arc}'"
 
     # 5) LibDBIcon-1.0 + LibDataBroker-1.1 standard minimap registration path
     lp = make_peer("BrokerTester", now_ts=t_now)
@@ -3136,7 +3045,7 @@ def test_17_v100_ui_lookup_wisps_and_sync_abort():
     lns.UI.SetMinimapShown(lns.UI, True)
     assert lns.db.settings.minimap.hide is False and calls.shown >= 1
 
-    print("  OK: X1 sync abort, pinned wisps + colored leylines, 3-step welcome, native Options, Validity Pill, Market Lookup & LibDBIcon verified!")
+    print("  OK: X1 sync abort, pinned wisps + colored leylines, 3-step welcome, native Options, Validity Pill & LibDBIcon verified!")
 
 
 def main():
@@ -3156,7 +3065,7 @@ def main():
     test_14_preserve_real_ah_timestamps()
     test_15_tooltip_age_ah_badge_and_suffix_names()
     test_16_audit_v082_sync_hardening()
-    test_17_v100_ui_lookup_wisps_and_sync_abort()
+    test_17_v100_ui_wisps_and_sync_abort()
     print("\nALL 17 TESTS PASSED.")
 
 

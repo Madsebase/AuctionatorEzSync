@@ -1,10 +1,9 @@
 -- AuctionatorEzSync: authentic WoW: Forever / Classic Azeroth UI.
 -- Movable, resizable (bottom-right grip), with Minimap button, native Blizzard Options integration,
--- 3-step v1.0.0 welcome walkthrough, top-bar DB Validity pill, and 4 bottom tabs:
+-- 3-step v1.0.0 welcome walkthrough, top-bar DB Validity pill, and 3 bottom tabs:
 --   1. Sync Globe (3D Arcane Astrolabe with session-locked ally wisps)
 --   2. Live Activity (session cards, online allies, activity log)
 --   3. Price Stats (database validity KPIs, latest full scan, recent syncs, latest received prices)
---   4. Market Lookup (out-in-the-world DB search + neutral 7d trend + daily fluctuation history)
 local _, AS = ...
 
 local UI = {
@@ -18,28 +17,10 @@ local UI = {
     settingsCategoryID = nil,
     welcomeScheduled = false,
     welcomeWaitCombat = false,
-    linkHooked = false,
     activeTab = "map",
     peerRows = {},
     feedRows = {},
     priceRows = {},
-    lookupRows = {},
-    histRows = {},
-    suggestRows = {},
-    suggestions = {},
-    suggestIdx = 0,
-    lookupResults = {},
-    lookupTotal = 0,
-    lookupOffset = 0,
-    lookupQuery = "",
-    lookupSearching = false,
-    lookupSearchSeq = 0,
-    lookupProgFrac = 0,
-    lookupProgPhase = nil,
-    lookupDirty = false,
-    selectedLookupKey = nil,
-    selectedHistory = nil,
-    histOffset = 0,
 }
 AS.UI = UI
 
@@ -49,9 +30,6 @@ local MAX_W, MAX_H = 1080, 840
 local MAX_PEER_ROWS = 32
 local MAX_FEED_ROWS = 40
 local MAX_PRICE_ROWS = 32
-local MAX_LOOKUP_ROWS = 24
-local MAX_SUGGEST_ROWS = 8
-local MAX_HIST_ROWS = 14
 local MAX_EXPORT_ITEMS = 15000
 
 local BACKDROP_TEMPLATE = BackdropTemplateMixin and "BackdropTemplate" or nil
@@ -61,26 +39,14 @@ local TEX_TOOLTIP_BORDER = "Interface\\Tooltips\\UI-Tooltip-Border"
 local TEX_DIALOG_BG = "Interface\\DialogFrame\\UI-DialogBox-Background"
 local TEX_DIALOG_BORDER = "Interface\\DialogFrame\\UI-DialogBox-Border"
 local TEX_MINIMAP_ICON = AS.TEX_MINIMAP_ICON or "Interface\\AddOns\\AuctionatorEzSync\\Media\\MinimapIcon"
-local TEX_GLOBE_ICON = AS.TEX_GLOBE_ICON or "Interface\\AddOns\\AuctionatorEzSync\\Media\\GlobeCoin"
 local TEX_MASK = "Interface\\CharacterFrame\\TempPortraitAlphaMask"
 local TEX_GEAR = "Interface\\Buttons\\UI-OptionsButton"
-local TEX_QUESTION_ICON = "Interface\\Icons\\INV_Misc_QuestionMark"
 local TEX_GRAB_UP = "Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up"
 local TEX_GRAB_HI = "Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Highlight"
 local TEX_GRAB_DN = "Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Down"
 local GOLD_ICON = "|TInterface\\MoneyFrame\\UI-GoldIcon:12:12:2:0|t"
 local SILVER_ICON = "|TInterface\\MoneyFrame\\UI-SilverIcon:12:12:2:0|t"
 local COPPER_ICON = "|TInterface\\MoneyFrame\\UI-CopperIcon:12:12:2:0|t"
-
-local QUALITY_HEX = {
-    [0] = "9d9d9d",
-    [1] = "ffffff",
-    [2] = "1eff00",
-    [3] = "0070dd",
-    [4] = "a335ee",
-    [5] = "ff8000",
-    [6] = "e6cc80",
-}
 
 local function leatherBox(f, alpha, borderR, borderG, borderB)
     if f.SetBackdrop then
@@ -161,17 +127,6 @@ local function fmtMoney(copper)
     return table.concat(parts, " ")
 end
 
--- Neutral percentage formatter (no green/red "deal/spike" judgment).
-local function fmtNeutralPct(pct)
-    if type(pct) ~= "number" then return "–" end
-    local rounded = math.floor(math.abs(pct) + 0.5)
-    if rounded == 0 then return "0%" end
-    if pct > 0 then
-        return "+" .. tostring(rounded) .. "%"
-    end
-    return "-" .. tostring(rounded) .. "%"
-end
-
 local function resolveSuffixLabel(index)
     if AS.Bridge and AS.Bridge.ResolveSuffixName then
         return AS.Bridge:ResolveSuffixName(index)
@@ -182,26 +137,14 @@ end
 local function resolveItemLabel(entry)
     local id = entry.id
     local name = nil
-    local quality = nil
-    if AS.Bridge and AS.Bridge.ResolveItemInfo then
-        local info = AS.Bridge:ResolveItemInfo(id)
-        if info then
-            name = info.name
-            quality = info.quality
-        end
-    else
-        if C_Item and C_Item.GetItemNameByID then
-            local ok, n = pcall(C_Item.GetItemNameByID, id)
-            if ok and type(n) == "string" and n ~= "" then name = n end
-        end
-        if not name and C_Item and C_Item.RequestLoadItemDataByID then
-            pcall(C_Item.RequestLoadItemDataByID, id)
-        end
+    if C_Item and C_Item.GetItemNameByID then
+        local ok, n = pcall(C_Item.GetItemNameByID, id)
+        if ok and type(n) == "string" and n ~= "" then name = n end
+    end
+    if not name and C_Item and C_Item.RequestLoadItemDataByID then
+        pcall(C_Item.RequestLoadItemDataByID, id)
     end
     local label = name or ("Item #" .. tostring(id))
-    if quality and QUALITY_HEX[quality] and quality >= 2 then
-        label = "|cff" .. QUALITY_HEX[quality] .. label .. "|r"
-    end
     if entry.keyKind == 1 then
         local suf = resolveSuffixLabel(entry.keyExtra)
         if suf then
@@ -260,34 +203,6 @@ local function showValidityTooltip(owner, anchor, clickLines, existingTooltip)
     if not existingTooltip and tt.Show then
         tt:Show()
     end
-end
-
-local function fmtCompactHistDate(d)
-    if type(d) ~= "table" then return "" end
-    local Auc = AS.GetAuctionator()
-    local day0 = Auc and Auc.Constants and Auc.Constants.SCAN_DAY_0
-    if type(d.rawDay) == "number" and type(day0) == "number" then
-        local todayDay = math.floor((time() - day0) / 86400)
-        if d.rawDay == todayDay then
-            return "Today"
-        elseif d.rawDay == todayDay - 1 then
-            return "Yesterday"
-        end
-        local ts = d.rawDay * 86400 + day0
-        if date then
-            local ok, s = pcall(date, "%d %b", ts)
-            if ok and type(s) == "string" and s ~= "" then
-                return s
-            end
-        end
-    end
-    local raw = tostring(d.date or "")
-    if raw ~= "" then
-        local stripped = raw:gsub("^[^,]+,%s*", "")
-        stripped = stripped:gsub("^(%a%a%a)%a+%s+", "%1 ")
-        return stripped
-    end
-    return d.rawDay and ("Day " .. tostring(d.rawDay)) or ""
 end
 
 local function makePillButton(parent, name, onClick)
@@ -371,7 +286,7 @@ function UI:RegisterSettingsPanel()
     self.minimapSetting = addCheckbox(
         "showMinimap",
         "Show Minimap Button",
-        "Display the draggable Auctionator EzSync icon on the edge of your Minimap for quick status checks, Market Lookup, and Options.",
+        "Display the draggable Auctionator EzSync icon on the edge of your Minimap for quick status checks and Options.",
         true,
         function()
             UI:UpdateMinimapButton()
@@ -703,14 +618,14 @@ local WELCOME_PAGES = {
         heading = "Quick Tour of Your EzSync Window (/aez)",
         body = "•  DB Validity Pill (Top Bar, Minimap & Auction House): Shows at a glance whether your database is Fresh (< 2h), Aging (2h–6h), or Stale.\n\n"
             .. "•  Sync Globe & Live Activity: Watch allies sync as session-colored wisps and click any wisp to request newer prices.\n\n"
-            .. "•  Price Stats & Market Lookup: Search any item in your synced database while out questing or farming, and click it to inspect its multi-day price fluctuations.",
-        calloutTitle = "Tip: Shift-Click Any Item",
-        calloutBody = "Open the Market Lookup tab and Shift-click an item from your bags, chat, or crafting window to jump straight to its historical price range.",
+            .. "•  Price Stats: View database health, fresh 2-hour coverage, your latest full scan, and recently received prices.",
+        calloutTitle = "Always Automatic",
+        calloutBody = "Once installed, sync happens quietly in the background over Battle.net, a hidden realm channel, or guild chat while you play.",
     },
     {
         step = "Step 3 of 3  ·  Minimap Button",
         heading = "Quick Access on Your Minimap",
-        body = "We added a draggable Dual-Orbit Minimap button so you can check database freshness or open Market Lookup without typing slash commands:\n\n"
+        body = "We added a draggable Dual-Orbit Minimap button so you can check database freshness or open EzSync without typing slash commands:\n\n"
             .. "•  Left-Click: Open or close EzSync (/aez)\n"
             .. "•  Shift-Click: Pull missing prices now\n"
             .. "•  Right-Click: Open Options   ·   Drag: Move around Minimap",
@@ -914,7 +829,7 @@ function UI:ResetLayout()
 end
 
 function UI:SelectTab(tabKey)
-    if tabKey ~= "map" and tabKey ~= "live" and tabKey ~= "kpi" and tabKey ~= "lookup" then
+    if tabKey ~= "map" and tabKey ~= "live" and tabKey ~= "kpi" then
         tabKey = "map"
     end
     self.activeTab = tabKey
@@ -923,7 +838,6 @@ function UI:SelectTab(tabKey)
     f._pageMap:SetShown(tabKey == "map")
     f._pageLive:SetShown(tabKey == "live")
     f._pageKpi:SetShown(tabKey == "kpi")
-    if f._pageLookup then f._pageLookup:SetShown(tabKey == "lookup") end
     if f._tabBtns then
         for k, btn in pairs(f._tabBtns) do
             local active = (k == tabKey)
@@ -939,414 +853,8 @@ function UI:SelectTab(tabKey)
     end
     if tabKey == "map" and AS.MapUI and AS.MapUI.Layout then
         AS.MapUI:Layout()
-    elseif tabKey == "lookup" then
-        self:WarmLookupIndex()
-        self:RefreshLookupView()
     end
     self:Refresh()
-end
-
----------------------------------------------------------------------------
--- Market Lookup search, autocomplete dropdown, Shift-click & history
----------------------------------------------------------------------------
-function UI:EnsureItemLinkHook()
-    if self.linkHooked or not hooksecurefunc then return end
-    if not rawget(_G, "ChatEdit_InsertLink") then return end
-    self.linkHooked = true
-    pcall(hooksecurefunc, "ChatEdit_InsertLink", function(link)
-        if type(link) ~= "string" or AS.IsSecret(link) then return end
-        local f = UI.frame
-        local eb = f and f._lookupEdit
-        if not (f and eb and f:IsShown() and UI.activeTab == "lookup") then return end
-        if eb.HasFocus and not eb:HasFocus() then return end
-        local itemName = link:match("|h%[(.-)%]|h") or link
-        eb:SetText(itemName)
-        UI:HideSuggestions()
-        UI:RunLookupSearch(itemName)
-    end)
-end
-
-function UI:SetSearchProgress(active, pct, label)
-    self.lookupSearching = active and true or false
-    local f = self.frame
-    if not f then return end
-    if f._searchProgBg and f._searchProgFill then
-        if active then
-            local frac = math.max(0.08, math.min(1.0, tonumber(pct) or 0.15))
-            self.lookupProgFrac = frac
-            f._searchProgBg:Show()
-            f._searchProgFill:Show()
-            local bw = (f._searchProgBg.GetWidth and f._searchProgBg:GetWidth()) or 400
-            if bw <= 10 then bw = 400 end
-            f._searchProgFill:SetWidth(math.max(12, math.floor(bw * frac)))
-        else
-            self.lookupProgFrac = 0
-            self.lookupProgPhase = nil
-            f._searchProgBg:Hide()
-            f._searchProgFill:Hide()
-        end
-    end
-    if label and f._lookupCountLbl then
-        f._lookupCountLbl:SetText(label)
-    end
-end
-
-function UI:WarmLookupIndex()
-    if not (AS.Bridge and AS.Bridge.EnsureSearchIndexAsync) then return end
-    if AS.Bridge.searchIndex and (time() - (AS.Bridge.searchIndexBuiltAt or 0)) < 120 then
-        return
-    end
-    AS.Bridge:EnsureSearchIndexAsync(function(done, total)
-        if UI.activeTab ~= "lookup" then return end
-        local f = UI.frame
-        if not (f and f:IsShown()) then return end
-        if total and total <= 400 then return end
-        local frac = (total and total > 0) and (done / total) or 0.2
-        local pct = math.floor(math.max(1, math.min(99, frac * 100)))
-        if UI.lookupSearching or (f._lookupEdit and f._lookupEdit.HasFocus and f._lookupEdit:HasFocus()) then
-            UI:SetSearchProgress(true, frac, string.format("Indexing %d%%", pct))
-        end
-    end, function()
-        if not UI.lookupSearching then
-            UI:SetSearchProgress(false, 0, "")
-        end
-        local f = UI.frame
-        if f and f:IsShown() and UI.activeTab == "lookup" then
-            local eb = f._lookupEdit
-            if eb and eb.GetText and #(eb:GetText():gsub("^%s+", ""):gsub("%s+$", "")) >= 2
-                and (not eb.HasFocus or eb:HasFocus()) and not UI.lookupSearching then
-                UI:UpdateSuggestions(eb:GetText())
-            end
-        end
-    end)
-end
-
-function UI:HideSuggestions()
-    self.suggestions = {}
-    self.suggestIdx = 0
-    local f = self.frame
-    if f and f._suggestFrame then
-        f._suggestFrame:Hide()
-    end
-end
-
-function UI:HighlightSuggestion(idx)
-    self.suggestIdx = idx or 0
-    for i = 1, MAX_SUGGEST_ROWS do
-        local row = self.suggestRows[i]
-        if row and row._selBg then
-            row._selBg:SetShown(i == self.suggestIdx)
-        end
-    end
-end
-
-function UI:UpdateSuggestions(rawQuery)
-    local f = self.frame
-    if not (f and f._suggestFrame and AS.Bridge and AS.Bridge.GetLookupSuggestions) then return end
-    local q = tostring(rawQuery or ""):gsub("^%s+", ""):gsub("%s+$", "")
-    if #q < 2 then
-        self:HideSuggestions()
-        return
-    end
-    if not AS.Bridge.searchIndex then
-        self:WarmLookupIndex()
-        self:HideSuggestions()
-        return
-    end
-    local items = AS.Bridge:GetLookupSuggestions(q, MAX_SUGGEST_ROWS)
-    self.suggestions = items or {}
-    self.suggestIdx = 0
-    if #self.suggestions == 0 then
-        f._suggestFrame:Hide()
-        return
-    end
-    local n = math.min(#self.suggestions, MAX_SUGGEST_ROWS)
-    for i = 1, MAX_SUGGEST_ROWS do
-        local row = self.suggestRows[i]
-        local s = i <= n and self.suggestions[i] or nil
-        if row then
-            if s then
-                row._item = s
-                if row._icon then row._icon:SetTexture(s.icon or TEX_QUESTION_ICON) end
-                local nameTxt = s.displayName or s.name or ("Item #" .. tostring(s.id))
-                if s.quality and QUALITY_HEX[s.quality] then
-                    nameTxt = "|cff" .. QUALITY_HEX[s.quality] .. nameTxt .. "|r"
-                end
-                row._name:SetText(nameTxt)
-                row._price:SetText(fmtMoney(s.price))
-                if row._selBg then row._selBg:Hide() end
-                row:Show()
-            else
-                row._item = nil
-                row:Hide()
-            end
-        end
-    end
-    f._suggestFrame:SetHeight(n * 22 + 8)
-    f._suggestFrame:Show()
-end
-
-function UI:ApplySuggestion(s)
-    if not s then return end
-    local label = s.displayName or s.name or ""
-    local f = self.frame
-    if f and f._lookupEdit then
-        f._lookupEdit:SetText(label)
-        if f._lookupEdit.ClearFocus then f._lookupEdit:ClearFocus() end
-    end
-    self:HideSuggestions()
-    if s.dbKey then
-        self.selectedLookupKey = s.dbKey
-    end
-    self:RunLookupSearch(label)
-end
-
-function UI:SelectLookupItem(dbKey)
-    if not (dbKey and AS.Bridge and AS.Bridge.GetItemHistorySummary) then return end
-    self.selectedLookupKey = dbKey
-    self.selectedHistory = AS.Bridge:GetItemHistorySummary(dbKey)
-    self.histOffset = 0
-    self:RefreshLookupView()
-end
-
-function UI:SetLookupQuery(queryText)
-    local f = self:Create()
-    local txt = tostring(queryText or "")
-    if f and f._lookupEdit then
-        f._lookupEdit:SetText(txt)
-    end
-    self:HideSuggestions()
-    self:RunLookupSearch(txt)
-end
-
-function UI:RunLookupSearch(overrideQuery)
-    if not (AS.Bridge and AS.Bridge.SearchDatabaseAsync) then return end
-    local f = self.frame
-    local q = overrideQuery
-    if q == nil and f and f._lookupEdit and f._lookupEdit.GetText then
-        q = f._lookupEdit:GetText()
-    end
-    q = tostring(q or "")
-    local trimmed = q:gsub("^%s+", ""):gsub("%s+$", "")
-    self.lookupQuery = q
-    self.lookupDirty = false
-    self.lookupSearchSeq = (self.lookupSearchSeq or 0) + 1
-    local mySeq = self.lookupSearchSeq
-
-    -- Empty query resets cleanly to the Idle / Empty state (no auto-populated rows).
-    if trimmed == "" then
-        self.lookupResults = {}
-        self.lookupTotal = 0
-        self.lookupOffset = 0
-        self.selectedLookupKey = nil
-        self.selectedHistory = nil
-        self.histOffset = 0
-        self:SetSearchProgress(false, 0, "")
-        self:RefreshLookupView()
-        return
-    end
-
-    self.lookupProgPhase = "search"
-    self:SetSearchProgress(true, 0.12, "Searching...")
-
-    AS.Bridge:SearchDatabaseAsync(q, 80, function(results, total)
-        if mySeq ~= UI.lookupSearchSeq then return end
-        UI.lookupResults = results or {}
-        UI.lookupTotal = total or 0
-        UI.lookupOffset = 0
-        if #UI.lookupResults > 0 then
-            local keepSel = false
-            if UI.selectedLookupKey then
-                for i = 1, #UI.lookupResults do
-                    if UI.lookupResults[i].dbKey == UI.selectedLookupKey then
-                        keepSel = true
-                        break
-                    end
-                end
-            end
-            if not keepSel then
-                UI.selectedLookupKey = UI.lookupResults[1].dbKey
-            end
-            if UI.selectedLookupKey and AS.Bridge and AS.Bridge.GetItemHistorySummary then
-                UI.selectedHistory = AS.Bridge:GetItemHistorySummary(UI.selectedLookupKey)
-                UI.histOffset = 0
-            end
-        else
-            UI.selectedHistory = nil
-        end
-        UI:SetSearchProgress(false)
-        UI:RefreshLookupView()
-    end, function(done, total, phase)
-        if mySeq ~= UI.lookupSearchSeq then return end
-        local frac = (total and total > 0) and (done / total) or 0.25
-        local pct = math.floor(math.max(1, math.min(99, frac * 100)))
-        if phase == "index" then
-            UI:SetSearchProgress(true, frac, string.format("Indexing %d%%", pct))
-        else
-            UI:SetSearchProgress(true, frac, string.format("Searching %d%%", pct))
-        end
-    end)
-end
-
-function UI:RefreshLookupView()
-    local f = self.frame
-    if not f or not f._pageLookup then return end
-
-    local results = self.lookupResults or {}
-    local visRows = self.visibleLookupRows or 8
-    local maxOff = math.max(0, #results - visRows)
-    if self.lookupOffset > maxOff then self.lookupOffset = maxOff end
-    if self.lookupOffset < 0 then self.lookupOffset = 0 end
-
-    local trimmed = (self.lookupQuery or ""):gsub("^%s+", ""):gsub("%s+$", "")
-    local isIdle = (trimmed == "")
-    local showCols = (not isIdle and #results > 0)
-
-    if f._lookupColHeaders then
-        for i = 1, #f._lookupColHeaders do
-            f._lookupColHeaders[i]:SetShown(showCols)
-        end
-    end
-
-    if f._lookupCountLbl and not self.lookupSearching then
-        if isIdle then
-            f._lookupCountLbl:SetText("")
-        elseif #results == 0 then
-            f._lookupCountLbl:SetText("0 matches")
-        elseif (self.lookupTotal or 0) > #results then
-            f._lookupCountLbl:SetText(string.format("Top %d of %s", #results, AS.FmtCount(self.lookupTotal)))
-        else
-            f._lookupCountLbl:SetText(string.format("%d %s", #results, #results == 1 and "match" or "matches"))
-        end
-    end
-
-    if f._lookupEmptyTitle and f._lookupEmptySub then
-        if isIdle then
-            f._lookupEmptyTitle:SetText("Search Your Synced Market Database")
-            f._lookupEmptySub:SetText("Type an item name (2+ letters), choose a suggestion, or Shift-click an item from your bags or chat.")
-            f._lookupEmptyTitle:Show()
-            f._lookupEmptySub:Show()
-        elseif self.lookupSearching and #results == 0 then
-            f._lookupEmptyTitle:SetText("Searching Database...")
-            f._lookupEmptySub:SetText("Scanning synced prices for \"" .. trimmed .. "\"...")
-            f._lookupEmptyTitle:Show()
-            f._lookupEmptySub:Show()
-        elseif #results == 0 then
-            f._lookupEmptyTitle:SetText("No items found matching \"" .. trimmed .. "\"")
-            f._lookupEmptySub:SetText("Try a shorter keyword, check spelling, or run a Full Scan in Auctionator.")
-            f._lookupEmptyTitle:Show()
-            f._lookupEmptySub:Show()
-        else
-            f._lookupEmptyTitle:Hide()
-            f._lookupEmptySub:Hide()
-        end
-    end
-
-    for i = 1, MAX_LOOKUP_ROWS do
-        local row = self.lookupRows[i]
-        local entry = (not isIdle and i <= visRows) and results[self.lookupOffset + i] or nil
-        if row then
-            if entry then
-                row._entry = entry
-                local isSel = (entry.dbKey == self.selectedLookupKey)
-                if row._selBg then row._selBg:SetShown(isSel) end
-                if row._icon then
-                    row._icon:SetTexture(entry.icon or TEX_QUESTION_ICON)
-                end
-                local nameTxt = entry.name or ("Item #" .. tostring(entry.id))
-                if entry.quality and QUALITY_HEX[entry.quality] then
-                    nameTxt = "|cff" .. QUALITY_HEX[entry.quality] .. nameTxt .. "|r"
-                end
-                if entry.variantTag then
-                    nameTxt = nameTxt .. " |cff88aaff" .. entry.variantTag .. "|r"
-                end
-                row._item:SetText(nameTxt)
-                row._price:SetText(fmtMoney(entry.price))
-                row._avg7:SetText(entry.mean7 and fmtMoney(entry.mean7) or "|cff887c65–|r")
-                -- Neutral cream/silver trend percentage (never colored green/red as deal/spike).
-                row._vs7:SetText(fmtNeutralPct(entry.pctVs7d))
-                local ageStr = (entry.scanTs and AS.FmtPreciseAge(entry.scanTs))
-                    or (entry.ageDays and (entry.ageDays == 0 and "< 1d" or (tostring(entry.ageDays) .. "d ago")))
-                    or "–"
-                row._age:SetText(ageStr)
-                row:Show()
-            else
-                row._entry = nil
-                row:Hide()
-            end
-        end
-    end
-
-    -- Lower Pane: Historical Price Fluctuation Inspector
-    local histInfo = self.selectedHistory
-    if not histInfo then
-        if f._histTitle then
-            f._histTitle:SetText("PRICE FLUCTUATION HISTORY  |cff8c7e64(Select an item above to inspect daily highs & lows)|r")
-        end
-        if f._histMeta then f._histMeta:SetText("") end
-        for i = 1, MAX_HIST_ROWS do
-            if self.histRows[i] then self.histRows[i]:Hide() end
-        end
-        return
-    end
-
-    local titleName = histInfo.name or ("Item #" .. tostring(histInfo.id))
-    if histInfo.quality and QUALITY_HEX[histInfo.quality] then
-        titleName = "|cff" .. QUALITY_HEX[histInfo.quality] .. titleName .. "|r"
-    end
-    if histInfo.variantTag then
-        titleName = titleName .. " |cff88aaff" .. histInfo.variantTag .. "|r"
-    end
-    if f._histTitle then
-        f._histTitle:SetText("HISTORY:  " .. titleName)
-    end
-    if f._histMeta then
-        local avg7Txt = histInfo.mean7 and fmtMoney(histInfo.mean7) or "–"
-        local avg14Txt = histInfo.mean14 and fmtMoney(histInfo.mean14) or "–"
-        f._histMeta:SetText(string.format("7d Avg: %s   ·   14d Avg: %s   ·   Span: %s – %s",
-            avg7Txt, avg14Txt, fmtMoney(histInfo.allMin), fmtMoney(histInfo.allMax)))
-    end
-
-    local hist = histInfo.history or {}
-    local visHist = self.visibleHistRows or 5
-    local maxHOff = math.max(0, #hist - visHist)
-    if self.histOffset > maxHOff then self.histOffset = maxHOff end
-    if self.histOffset < 0 then self.histOffset = 0 end
-
-    local minP = histInfo.allMin or 0
-    local maxP = histInfo.allMax or minP
-    local span = math.max(1, maxP - minP)
-
-    for i = 1, MAX_HIST_ROWS do
-        local hRow = self.histRows[i]
-        local d = (i <= visHist) and hist[self.histOffset + i] or nil
-        if hRow then
-            if d then
-                local lo = tonumber(d.minSeen) or tonumber(d.maxSeen) or 0
-                local hi = tonumber(d.maxSeen) or lo
-                if hi < lo then hi = lo end
-                hRow._date:SetText(fmtCompactHistDate(d))
-                hRow._low:SetText(fmtMoney(lo))
-                hRow._high:SetText(hi > lo and ("– " .. fmtMoney(hi)) or "|cff8c7e64(steady)|r")
-                hRow._qty:SetText(d.available and ("x" .. AS.FmtCount(d.available)) or "–")
-
-                -- Neutral warm-brass horizontal range bar scaled within [allMin .. allMax]
-                local trackW = (hRow._track.GetWidth and hRow._track:GetWidth()) or 140
-                if trackW <= 10 then trackW = 140 end
-                local startFrac = (maxP > minP) and math.max(0, math.min(1, (lo - minP) / span)) or 0.35
-                local endFrac = (maxP > minP) and math.max(startFrac, math.min(1, (hi - minP) / span)) or 0.65
-                local leftPx = math.floor(startFrac * (trackW - 6))
-                local barW = math.max(6, math.floor((endFrac - startFrac) * trackW))
-                if leftPx + barW > trackW then barW = math.max(4, trackW - leftPx) end
-                hRow._bar:ClearAllPoints()
-                hRow._bar:SetPoint("LEFT", hRow._track, "LEFT", leftPx, 0)
-                hRow._bar:SetWidth(barW)
-                hRow:Show()
-            else
-                hRow:Hide()
-            end
-        end
-    end
 end
 
 ---------------------------------------------------------------------------
@@ -1501,7 +1009,7 @@ end
 
 local function makeBottomTab(parent, label, onClick)
     local tab = CreateFrame("Button", nil, parent, BACKDROP_TEMPLATE)
-    tab:SetSize(114, 26)
+    tab:SetSize(116, 26)
     leatherBox(tab, 0.92, 0.68, 0.54, 0.30)
     local fs = tab:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     fs:SetPoint("CENTER", 0, 0)
@@ -1557,16 +1065,6 @@ function UI:Reflow()
     if f._pricePane then
         local pricePaneH = math.max(100, h - 286)
         self.visiblePriceRows = math.max(4, math.min(MAX_PRICE_ROWS, math.floor((pricePaneH - 49) / 19)))
-    end
-
-    if f._lookupPane and f._histPane then
-        local availH = math.max(200, h - 166)
-        local histH = math.max(122, math.min(220, math.floor(availH * 0.40)))
-        local lookH = math.max(110, availH - histH - 8)
-        f._lookupPane:SetHeight(lookH)
-        f._histPane:SetHeight(histH)
-        self.visibleLookupRows = math.max(4, math.min(MAX_LOOKUP_ROWS, math.floor((lookH - 34) / 20)))
-        self.visibleHistRows = math.max(3, math.min(MAX_HIST_ROWS, math.floor((histH - 44) / 17)))
     end
 
     if AS.MapUI and AS.MapUI.Layout then
@@ -1966,7 +1464,7 @@ function UI:Create()
 
     local pHdr = pricePane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     pHdr:SetPoint("TOPLEFT", 10, -8)
-    pHdr:SetText("LATEST RECEIVED PRICES  |cff8c7e64(Click any item for price history)|r")
+    pHdr:SetText("LATEST RECEIVED PRICES")
 
     local colItem = pricePane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     colItem:SetPoint("TOPLEFT", 10, -24)
@@ -2029,470 +1527,20 @@ function UI:Create()
         row:SetScript("OnLeave", function()
             if GameTooltip and GameTooltip.Hide then GameTooltip:Hide() end
         end)
-        row:SetScript("OnClick", function(selfRow)
-            if selfRow._dbKey then
-                local itemName = nil
-                if AS.Bridge and AS.Bridge.ResolveItemInfo and selfRow._itemID then
-                    local info = AS.Bridge:ResolveItemInfo(selfRow._itemID)
-                    if info and info.name then itemName = info.name end
-                end
-                UI:SelectTab("lookup")
-                if itemName then
-                    UI.selectedLookupKey = selfRow._dbKey
-                    UI:SetLookupQuery(itemName)
-                else
-                    UI:SelectLookupItem(selfRow._dbKey)
-                end
-            end
-        end)
 
         row._item, row._price, row._qty, row._from, row._age = rItem, rPrice, rQty, rFrom, rAge
         row:Hide()
         self.priceRows[i] = row
     end
 
-    -- Page 4: Market Lookup (Out-in-the-world Database Search + Daily Price Fluctuation History)
-    local pageLookup = CreateFrame("Frame", nil, body)
-    pageLookup:SetPoint("TOPLEFT", 0, pageTop)
-    pageLookup:SetPoint("BOTTOMRIGHT", 0, 0)
-    pageLookup:Hide()
-    f._pageLookup = pageLookup
-
-    local searchBar = CreateFrame("Frame", nil, pageLookup, BACKDROP_TEMPLATE)
-    searchBar:SetHeight(28)
-    searchBar:SetPoint("TOPLEFT", 14, -2)
-    searchBar:SetPoint("TOPRIGHT", -14, -2)
-    leatherBox(searchBar, 0.94, 0.68, 0.54, 0.30)
-
-    local searchLbl = searchBar:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    searchLbl:SetPoint("LEFT", 10, 0)
-    searchLbl:SetTextColor(0.92, 0.78, 0.42, 1)
-    searchLbl:SetText("Search DB:")
-
-    local clearBtn = makeBtn(searchBar, "Clear", 48, 20, function()
-        UI:HideSuggestions()
-        if f._lookupEdit then
-            f._lookupEdit:SetText("")
-            if f._lookupEdit.ClearFocus then f._lookupEdit:ClearFocus() end
-        end
-        UI:RunLookupSearch("")
-    end)
-    clearBtn:SetPoint("RIGHT", -6, 0)
-
-    local goBtn = makeBtn(searchBar, "Search", 54, 20, function()
-        UI:HideSuggestions()
-        if f._lookupEdit and f._lookupEdit.ClearFocus then f._lookupEdit:ClearFocus() end
-        UI:RunLookupSearch()
-    end)
-    goBtn:SetPoint("RIGHT", clearBtn, "LEFT", -4, 0)
-
-    local countLbl = searchBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    countLbl:SetPoint("RIGHT", goBtn, "LEFT", -8, 0)
-    countLbl:SetTextColor(0.90, 0.80, 0.56, 1)
-    countLbl:SetText("")
-    f._lookupCountLbl = countLbl
-
-    local searchProgBg = searchBar:CreateTexture(nil, "ARTWORK")
-    searchProgBg:SetPoint("BOTTOMLEFT", 4, 2)
-    searchProgBg:SetPoint("BOTTOMRIGHT", -4, 2)
-    searchProgBg:SetHeight(3)
-    searchProgBg:SetColorTexture(0.10, 0.08, 0.06, 0.90)
-    searchProgBg:Hide()
-    local searchProgFill = searchBar:CreateTexture(nil, "OVERLAY")
-    searchProgFill:SetPoint("LEFT", searchProgBg, "LEFT", 0, 0)
-    searchProgFill:SetHeight(3)
-    searchProgFill:SetWidth(20)
-    searchProgFill:SetColorTexture(0.96, 0.78, 0.28, 1)
-    searchProgFill:Hide()
-    f._searchProgBg = searchProgBg
-    f._searchProgFill = searchProgFill
-
-    local lookupEdit = CreateFrame("EditBox", "AuctionatorEzSyncLookupEdit", searchBar)
-    lookupEdit:SetPoint("LEFT", searchLbl, "RIGHT", 8, 0)
-    lookupEdit:SetPoint("RIGHT", countLbl, "LEFT", -8, 0)
-    lookupEdit:SetHeight(20)
-    lookupEdit:SetAutoFocus(false)
-    if lookupEdit.SetFontObject then lookupEdit:SetFontObject("ChatFontNormal") end
-
-    local placeholder = searchBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    placeholder:SetPoint("LEFT", lookupEdit, "LEFT", 2, 0)
-    placeholder:SetTextColor(0.62, 0.56, 0.44, 0.90)
-    placeholder:SetText("Type item name or Shift-click an item...")
-
-    local searchSeq = 0
-    lookupEdit:SetScript("OnTextChanged", function(selfEb, userInput)
-        local txt = selfEb:GetText() or ""
-        placeholder:SetShown(txt == "")
-        if not userInput then return end
-        local trimmed = txt:gsub("^%s+", ""):gsub("%s+$", "")
-        if #trimmed >= 2 then
-            UI:UpdateSuggestions(txt)
-        else
-            UI:HideSuggestions()
-        end
-        searchSeq = searchSeq + 1
-        local mySeq = searchSeq
-        if trimmed == "" then
-            UI:RunLookupSearch("")
-            return
-        end
-        if C_Timer and C_Timer.After then
-            C_Timer.After(0.28, function()
-                if mySeq == searchSeq then
-                    UI:RunLookupSearch(selfEb:GetText() or "")
-                end
-            end)
-        else
-            UI:RunLookupSearch(txt)
-        end
-    end)
-    lookupEdit:SetScript("OnKeyDown", function(_, key)
-        if not (f._suggestFrame and f._suggestFrame:IsShown() and #UI.suggestions > 0) then return end
-        if key == "DOWN" then
-            local nextIdx = (UI.suggestIdx or 0) + 1
-            if nextIdx > #UI.suggestions then nextIdx = 1 end
-            UI:HighlightSuggestion(nextIdx)
-        elseif key == "UP" then
-            local prevIdx = (UI.suggestIdx or 1) - 1
-            if prevIdx < 1 then prevIdx = #UI.suggestions end
-            UI:HighlightSuggestion(prevIdx)
-        end
-    end)
-    lookupEdit:SetScript("OnTabPressed", function()
-        if f._suggestFrame and f._suggestFrame:IsShown() and #UI.suggestions > 0 then
-            local nextIdx = (UI.suggestIdx or 0) + 1
-            if nextIdx > #UI.suggestions then nextIdx = 1 end
-            UI:HighlightSuggestion(nextIdx)
-        end
-    end)
-    lookupEdit:SetScript("OnEnterPressed", function(selfEb)
-        if f._suggestFrame and f._suggestFrame:IsShown() and UI.suggestIdx > 0 and UI.suggestions[UI.suggestIdx] then
-            searchSeq = searchSeq + 1
-            UI:ApplySuggestion(UI.suggestions[UI.suggestIdx])
-            return
-        end
-        UI:HideSuggestions()
-        if selfEb.ClearFocus then selfEb:ClearFocus() end
-        searchSeq = searchSeq + 1
-        UI:RunLookupSearch(selfEb:GetText() or "")
-    end)
-    lookupEdit:SetScript("OnEscapePressed", function(selfEb)
-        if f._suggestFrame and f._suggestFrame:IsShown() then
-            UI:HideSuggestions()
-            return
-        end
-        if selfEb.ClearFocus then selfEb:ClearFocus() end
-    end)
-    lookupEdit:SetScript("OnEditFocusGained", function(selfEb)
-        UI:WarmLookupIndex()
-        local txt = selfEb:GetText() or ""
-        if #(txt:gsub("^%s+", ""):gsub("%s+$", "")) >= 2 then
-            UI:UpdateSuggestions(txt)
-        end
-    end)
-    lookupEdit:SetScript("OnEditFocusLost", function()
-        if C_Timer and C_Timer.After then
-            C_Timer.After(0.15, function()
-                UI:HideSuggestions()
-            end)
-        else
-            UI:HideSuggestions()
-        end
-    end)
-    f._lookupEdit = lookupEdit
-    self:EnsureItemLinkHook()
-
-    -- Floating autocomplete / text-suggestion dropdown below searchBar
-    local suggestFrame = CreateFrame("Frame", "AuctionatorEzSyncLookupSuggest", pageLookup, BACKDROP_TEMPLATE)
-    suggestFrame:SetPoint("TOPLEFT", searchBar, "BOTTOMLEFT", 0, -2)
-    suggestFrame:SetPoint("TOPRIGHT", searchBar, "BOTTOMRIGHT", 0, -2)
-    suggestFrame:SetHeight(MAX_SUGGEST_ROWS * 22 + 8)
-    suggestFrame:SetFrameStrata("DIALOG")
-    if suggestFrame.SetFrameLevel then suggestFrame:SetFrameLevel(40) end
-    leatherBox(suggestFrame, 0.98, 0.80, 0.64, 0.34)
-    suggestFrame:Hide()
-    f._suggestFrame = suggestFrame
-
-    for i = 1, MAX_SUGGEST_ROWS do
-        local sRow = CreateFrame("Button", nil, suggestFrame)
-        sRow:SetPoint("TOPLEFT", 5, -4 - (i - 1) * 22)
-        sRow:SetPoint("TOPRIGHT", -5, -4 - (i - 1) * 22)
-        sRow:SetHeight(21)
-        sRow:EnableMouse(true)
-
-        local sSel = sRow:CreateTexture(nil, "BACKGROUND")
-        sSel:SetAllPoints(sRow)
-        sSel:SetColorTexture(0.95, 0.78, 0.30, 0.22)
-        sSel:Hide()
-
-        local sHl = sRow:CreateTexture(nil, "HIGHLIGHT")
-        sHl:SetAllPoints(sRow)
-        sHl:SetColorTexture(1.0, 0.90, 0.60, 0.14)
-
-        local sIcon = sRow:CreateTexture(nil, "ARTWORK")
-        sIcon:SetSize(16, 16)
-        sIcon:SetPoint("LEFT", 4, 0)
-        sIcon:SetTexture(TEX_QUESTION_ICON)
-
-        local sPrice = sRow:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        sPrice:SetPoint("RIGHT", -6, 0)
-
-        local sName = sRow:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        sName:SetPoint("LEFT", sIcon, "RIGHT", 6, 0)
-        sName:SetPoint("RIGHT", sPrice, "LEFT", -8, 0)
-        if sName.SetJustifyH then sName:SetJustifyH("LEFT") end
-        if sName.SetWordWrap then sName:SetWordWrap(false) end
-        sName:SetTextColor(1.0, 0.94, 0.80, 1)
-
-        sRow:SetScript("OnClick", function(selfRow)
-            if selfRow._item then
-                searchSeq = searchSeq + 1
-                UI:ApplySuggestion(selfRow._item)
-            end
-        end)
-
-        sRow._selBg, sRow._icon, sRow._name, sRow._price = sSel, sIcon, sName, sPrice
-        sRow:Hide()
-        self.suggestRows[i] = sRow
-    end
-
-    local lookupPane = CreateFrame("Frame", nil, pageLookup, BACKDROP_TEMPLATE)
-    lookupPane:SetPoint("TOPLEFT", 14, -36)
-    lookupPane:SetPoint("TOPRIGHT", -14, -36)
-    lookupPane:SetHeight(185)
-    if lookupPane.SetClipsChildren then lookupPane:SetClipsChildren(true) end
-    if lookupPane.EnableMouseWheel then lookupPane:EnableMouseWheel(true) end
-    lookupPane:SetScript("OnMouseWheel", function(_, delta)
-        UI.lookupOffset = (UI.lookupOffset or 0) - (delta or 0) * 3
-        UI:RefreshLookupView()
-    end)
-    leatherBox(lookupPane, 0.90, 0.62, 0.49, 0.26)
-    f._lookupPane = lookupPane
-
-    local lkColItem = lookupPane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    lkColItem:SetPoint("TOPLEFT", 10, -8)
-    lkColItem:SetTextColor(0.76, 0.66, 0.46, 1)
-    lkColItem:SetText("ITEM  |cff8c7e64(scroll wheel · click for history)|r")
-
-    local lkColPrice = lookupPane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    lkColPrice:SetPoint("TOPRIGHT", -218, -8)
-    lkColPrice:SetTextColor(0.76, 0.66, 0.46, 1)
-    lkColPrice:SetText("LATEST")
-
-    local lkColAvg = lookupPane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    lkColAvg:SetPoint("TOPRIGHT", -120, -8)
-    lkColAvg:SetTextColor(0.76, 0.66, 0.46, 1)
-    lkColAvg:SetText("7D AVG")
-
-    local lkColTrend = lookupPane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    lkColTrend:SetPoint("TOPRIGHT", -66, -8)
-    lkColTrend:SetTextColor(0.76, 0.66, 0.46, 1)
-    lkColTrend:SetText("VS 7D")
-
-    local lkColAge = lookupPane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    lkColAge:SetPoint("TOPRIGHT", -10, -8)
-    lkColAge:SetTextColor(0.76, 0.66, 0.46, 1)
-    lkColAge:SetText("AGE")
-    f._lookupColHeaders = { lkColItem, lkColPrice, lkColAvg, lkColTrend, lkColAge }
-
-    local lkEmptyTitle = lookupPane:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    lkEmptyTitle:SetPoint("CENTER", lookupPane, "CENTER", 0, 10)
-    lkEmptyTitle:SetTextColor(0.95, 0.84, 0.50, 1)
-    lkEmptyTitle:SetText("Search Your Synced Market Database")
-    local lkEmptySub = lookupPane:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    lkEmptySub:SetPoint("TOP", lkEmptyTitle, "BOTTOM", 0, -6)
-    lkEmptySub:SetPoint("LEFT", lookupPane, "LEFT", 28, 0)
-    lkEmptySub:SetPoint("RIGHT", lookupPane, "RIGHT", -28, 0)
-    if lkEmptySub.SetJustifyH then lkEmptySub:SetJustifyH("CENTER") end
-    if lkEmptySub.SetWordWrap then lkEmptySub:SetWordWrap(true) end
-    lkEmptySub:SetTextColor(0.80, 0.74, 0.60, 0.92)
-    lkEmptySub:SetText("Type an item name (2+ letters), choose a suggestion, or Shift-click an item from your bags or chat.")
-    f._lookupEmptyTitle = lkEmptyTitle
-    f._lookupEmptySub = lkEmptySub
-
-    for i = 1, MAX_LOOKUP_ROWS do
-        local row = CreateFrame("Button", nil, lookupPane)
-        row:SetPoint("TOPLEFT", 8, -26 - (i - 1) * 20)
-        row:SetPoint("TOPRIGHT", -8, -26 - (i - 1) * 20)
-        row:SetHeight(19)
-        row:EnableMouse(true)
-
-        local selBg = row:CreateTexture(nil, "BACKGROUND")
-        selBg:SetAllPoints(row)
-        selBg:SetColorTexture(0.95, 0.78, 0.30, 0.16)
-        selBg:Hide()
-
-        local hl = row:CreateTexture(nil, "HIGHLIGHT")
-        hl:SetAllPoints(row)
-        hl:SetColorTexture(1.0, 0.90, 0.60, 0.08)
-
-        local icon = row:CreateTexture(nil, "ARTWORK")
-        icon:SetSize(16, 16)
-        icon:SetPoint("LEFT", 2, 0)
-        icon:SetTexture(TEX_QUESTION_ICON)
-
-        local rPrice = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        rPrice:SetPoint("RIGHT", -210, 0)
-
-        local rItem = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        rItem:SetPoint("LEFT", icon, "RIGHT", 6, 0)
-        rItem:SetPoint("RIGHT", rPrice, "LEFT", -8, 0)
-        if rItem.SetJustifyH then rItem:SetJustifyH("LEFT") end
-        if rItem.SetWordWrap then rItem:SetWordWrap(false) end
-        rItem:SetTextColor(1.0, 0.94, 0.80, 1)
-
-        local rAvg7 = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        rAvg7:SetPoint("RIGHT", -112, 0)
-
-        local rVs7 = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        rVs7:SetPoint("RIGHT", -58, 0)
-        rVs7:SetTextColor(0.90, 0.86, 0.76, 1)
-
-        local rAge = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        rAge:SetPoint("RIGHT", -2, 0)
-        rAge:SetTextColor(0.76, 0.70, 0.56, 1)
-
-        row:SetScript("OnEnter", function(selfRow)
-            local e = selfRow._entry
-            if e and GameTooltip and GameTooltip.SetOwner then
-                GameTooltip:SetOwner(selfRow, "ANCHOR_RIGHT")
-                if e.link and GameTooltip.SetHyperlink then
-                    pcall(GameTooltip.SetHyperlink, GameTooltip, e.link)
-                elseif e.id and GameTooltip.SetItemByID then
-                    pcall(GameTooltip.SetItemByID, GameTooltip, e.id)
-                end
-                GameTooltip:Show()
-            end
-        end)
-        row:SetScript("OnLeave", function()
-            if GameTooltip and GameTooltip.Hide then GameTooltip:Hide() end
-        end)
-        row:SetScript("OnClick", function(selfRow)
-            local e = selfRow._entry
-            if e and e.dbKey then
-                if IsShiftKeyDown and IsShiftKeyDown() and e.link and ChatEdit_InsertLink then
-                    pcall(ChatEdit_InsertLink, e.link)
-                else
-                    UI:SelectLookupItem(e.dbKey)
-                end
-            end
-        end)
-
-        row._selBg, row._icon, row._item, row._price, row._avg7, row._vs7, row._age =
-            selBg, icon, rItem, rPrice, rAvg7, rVs7, rAge
-        row:Hide()
-        self.lookupRows[i] = row
-    end
-
-    local histPane = CreateFrame("Frame", nil, pageLookup, BACKDROP_TEMPLATE)
-    histPane:SetPoint("TOPLEFT", lookupPane, "BOTTOMLEFT", 0, -8)
-    histPane:SetPoint("BOTTOMRIGHT", -14, 12)
-    if histPane.SetClipsChildren then histPane:SetClipsChildren(true) end
-    if histPane.EnableMouseWheel then histPane:EnableMouseWheel(true) end
-    histPane:SetScript("OnMouseWheel", function(_, delta)
-        UI.histOffset = (UI.histOffset or 0) - (delta or 0) * 2
-        UI:RefreshLookupView()
-    end)
-    leatherBox(histPane, 0.92, 0.64, 0.50, 0.28)
-    f._histPane = histPane
-
-    local histTitle = histPane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    histTitle:SetPoint("TOPLEFT", 10, -8)
-    histTitle:SetTextColor(0.95, 0.82, 0.44, 1)
-    histTitle:SetText("PRICE FLUCTUATION HISTORY")
-    f._histTitle = histTitle
-
-    local histMeta = histPane:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    histMeta:SetPoint("TOPRIGHT", -10, -8)
-    histMeta:SetTextColor(0.86, 0.80, 0.66, 1)
-    f._histMeta = histMeta
-
-    local hColDate = histPane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    hColDate:SetPoint("TOPLEFT", 10, -24)
-    hColDate:SetTextColor(0.74, 0.64, 0.44, 1)
-    hColDate:SetText("DATE")
-
-    local hColSpan = histPane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    hColSpan:SetPoint("TOPLEFT", 86, -24)
-    hColSpan:SetTextColor(0.74, 0.64, 0.44, 1)
-    hColSpan:SetText("DAILY RANGE")
-
-    local hColLow = histPane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    hColLow:SetPoint("TOPRIGHT", -166, -24)
-    hColLow:SetTextColor(0.74, 0.64, 0.44, 1)
-    hColLow:SetText("LOW")
-
-    local hColHigh = histPane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    hColHigh:SetPoint("TOPRIGHT", -64, -24)
-    hColHigh:SetTextColor(0.74, 0.64, 0.44, 1)
-    hColHigh:SetText("HIGH")
-
-    local hColQty = histPane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    hColQty:SetPoint("TOPRIGHT", -10, -24)
-    hColQty:SetTextColor(0.74, 0.64, 0.44, 1)
-    hColQty:SetText("SEEN")
-
-    for i = 1, MAX_HIST_ROWS do
-        local hRow = CreateFrame("Frame", nil, histPane)
-        hRow:SetPoint("TOPLEFT", 8, -40 - (i - 1) * 17)
-        hRow:SetPoint("TOPRIGHT", -8, -40 - (i - 1) * 17)
-        hRow:SetHeight(16)
-
-        local dTxt = hRow:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        dTxt:SetPoint("LEFT", 2, 0)
-        dTxt:SetWidth(72)
-        if dTxt.SetJustifyH then dTxt:SetJustifyH("LEFT") end
-        if dTxt.SetWordWrap then dTxt:SetWordWrap(false) end
-        dTxt:SetTextColor(0.92, 0.86, 0.72, 1)
-
-        local track = CreateFrame("Frame", nil, hRow)
-        track:SetHeight(7)
-        track:SetPoint("LEFT", 78, 0)
-        track:SetPoint("RIGHT", -252, 0)
-        local trackBg = track:CreateTexture(nil, "BACKGROUND")
-        trackBg:SetAllPoints(track)
-        trackBg:SetColorTexture(0.10, 0.08, 0.06, 0.85)
-        local bar = track:CreateTexture(nil, "ARTWORK")
-        bar:SetHeight(7)
-        bar:SetPoint("LEFT", track, "LEFT", 0, 0)
-        bar:SetWidth(12)
-        bar:SetColorTexture(0.88, 0.70, 0.30, 0.90)
-
-        local lowTxt = hRow:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        lowTxt:SetPoint("RIGHT", -158, 0)
-        lowTxt:SetWidth(86)
-        if lowTxt.SetJustifyH then lowTxt:SetJustifyH("RIGHT") end
-        if lowTxt.SetWordWrap then lowTxt:SetWordWrap(false) end
-
-        local highTxt = hRow:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        highTxt:SetPoint("RIGHT", -56, 0)
-        highTxt:SetWidth(94)
-        if highTxt.SetJustifyH then highTxt:SetJustifyH("RIGHT") end
-        if highTxt.SetWordWrap then highTxt:SetWordWrap(false) end
-
-        local qtyTxt = hRow:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        qtyTxt:SetPoint("RIGHT", -2, 0)
-        qtyTxt:SetWidth(48)
-        if qtyTxt.SetJustifyH then qtyTxt:SetJustifyH("RIGHT") end
-        if qtyTxt.SetWordWrap then qtyTxt:SetWordWrap(false) end
-        qtyTxt:SetTextColor(0.80, 0.74, 0.60, 1)
-
-        hRow._date, hRow._track, hRow._bar, hRow._low, hRow._high, hRow._qty =
-            dTxt, track, bar, lowTxt, highTxt, qtyTxt
-        hRow:Hide()
-        self.histRows[i] = hRow
-    end
-
-    -- 4 classic bottom tabs anchored below the main frame
+    -- 3 classic bottom tabs anchored below the main frame
     local tabMap = makeBottomTab(f, "Sync Globe", function() UI:SelectTab("map") end)
     tabMap:SetPoint("TOPLEFT", f, "BOTTOMLEFT", 16, 4)
     local tabLive = makeBottomTab(f, "Live Activity", function() UI:SelectTab("live") end)
     tabLive:SetPoint("LEFT", tabMap, "RIGHT", 4, 0)
     local tabKpi = makeBottomTab(f, "Price Stats", function() UI:SelectTab("kpi") end)
     tabKpi:SetPoint("LEFT", tabLive, "RIGHT", 4, 0)
-    local tabLookup = makeBottomTab(f, "Market Lookup", function() UI:SelectTab("lookup") end)
-    tabLookup:SetPoint("LEFT", tabKpi, "RIGHT", 4, 0)
-    f._tabBtns = { map = tabMap, live = tabLive, kpi = tabKpi, lookup = tabLookup }
+    f._tabBtns = { map = tabMap, live = tabLive, kpi = tabKpi }
 
     -- Native WoW bottom-right resize grip (right-click resets size & scale)
     local grip = CreateFrame("Button", nil, f)
@@ -2608,11 +1656,6 @@ function UI:Refresh()
         if AS.MapUI and AS.MapUI.SyncPeers then
             AS.MapUI:SyncPeers()
         end
-        return
-    end
-
-    if self.activeTab == "lookup" then
-        self:RefreshLookupView()
         return
     end
 
@@ -2795,9 +1838,6 @@ function UI:Show()
     if not f then return end
     f:Show()
     self:Reflow()
-    if self.activeTab == "lookup" and self.lookupDirty then
-        self:RunLookupSearch()
-    end
     self:Refresh()
 end
 
