@@ -9,10 +9,6 @@ local MapUI = {
     ambientGlow = nil,
     horizonLines = {},
     compassTicks = {},
-    arcLines = {},      -- 3 gilded armillary rings (depth-shaded brass -> bronze)
-    spindleLine = nil,  -- central polar spindle axis
-    finials = {},       -- north/south glowing brass pole tips
-    ringBeads = {},     -- 6 brass beads riding the 3 armillary rings
     motes = {},         -- 10 drifting ambient stardust motes
     peerNodes = {},
     peerLinks = {},     -- [i] = { l1, l2, l3 } curved Bezier arc segments (adaptive LOD)
@@ -36,7 +32,6 @@ local MapUI = {
     layoutW = 0,
     layoutH = 0,
     radius = 120,
-    armRadius = 70,
     baseLevel = 2,
     activeCount = 0,
     overflowCount = 0,
@@ -49,10 +44,8 @@ local MAX_ORBS = 18
 local MAX_RIPPLES = 6
 local MAX_POPUPS = 6
 local HORIZON_SEGS = 28
-local ARC_SEGS = 20
 local LINK_SEGS = 3
 local LOD_CURVE_THRESHOLD = 16
-local NUM_BEADS = 6
 local NUM_MOTES = 10
 local TWO_PI = math.pi * 2
 local GOLDEN_ANGLE = math.pi * (3 - math.sqrt(5))
@@ -76,32 +69,6 @@ local TEX_MASK = "Interface\\CharacterFrame\\TempPortraitAlphaMask"
 local TEX_CENTER_ICON = AS.TEX_GLOBE_ICON or "Interface\\AddOns\\AuctionatorEzSync\\Media\\GlobeCoin"
 local TEX_MARBLE = "Interface\\FrameGeneral\\UI-Background-Marble"
 local TEX_BORDER = "Interface\\Tooltips\\UI-Tooltip-Border"
-
--- Precomputed unit vectors for the 3 armillary rings.
-local ARC_POINTS = {}
-do
-    local cos, sin = math.cos, math.sin
-    local r1, r2, r3 = {}, {}, {}
-    local c55, s55 = cos(math.rad(55)), sin(math.rad(55))
-    for i = 0, ARC_SEGS do
-        local a = (i / ARC_SEGS) * TWO_PI
-        local ca, sa = cos(a), sin(a)
-        r1[i + 1] = { ca, 0, sa }            -- Equatorial brass band
-        r2[i + 1] = { 0, sa, ca }            -- Prime meridian
-        r3[i + 1] = { ca * c55, sa, ca * s55 } -- Tilted ecliptic band
-    end
-    ARC_POINTS = { r1, r2, r3 }
-end
-
--- Precomputed 3D ring-bead phase descriptors: { ringIdx, speed, phase }.
-local BEAD_SPECS = {
-    { 1,  0.42, 0.00 },
-    { 1,  0.42, math.pi },
-    { 2, -0.34, 0.65 },
-    { 2, -0.34, 0.65 + math.pi },
-    { 3,  0.29, 1.40 },
-    { 3,  0.29, 1.40 + math.pi },
-}
 
 -- Precomputed ambient stardust mote orbits (deterministic, zero runtime alloc).
 local MOTE_SPECS = {}
@@ -209,18 +176,6 @@ local function arcControl(tx, ty, sign, sway)
     return mx + (-ty / len) * bow, my + (tx / len) * bow
 end
 
--- Point on armillary ring index (1..3) at angle a.
-local function ringVec(ringIdx, a)
-    local ca, sa = math.cos(a), math.sin(a)
-    if ringIdx == 1 then
-        return ca, 0, sa
-    elseif ringIdx == 2 then
-        return 0, sa, ca
-    else
-        return ca * 0.573576, sa, ca * 0.819152 -- cos/sin(55 deg)
-    end
-end
-
 -- Evenly distribute n points on a unit sphere via Fibonacci spiral.
 local function spherePoint(idx, total)
     if total <= 1 then return 0.80, 0.18, 0.57 end
@@ -254,40 +209,6 @@ local function buildSphereWireframe(canvas)
     for i = 1, 4 do
         local l = makeLine(canvas, "BACKGROUND", 1.8, 0.90, 0.72, 0.32, 0.38)
         if l then MapUI.compassTicks[i] = l end
-    end
-
-    -- Inner 3D rotating brass armillary cage
-    MapUI.arcLines = {}
-    for rIdx = 1, 3 do
-        local segs = {}
-        for i = 1, ARC_SEGS do
-            local l = makeLine(canvas, "BORDER", 1.4, 0.92, 0.74, 0.32, 0.32)
-            if l then segs[i] = l end
-        end
-        MapUI.arcLines[rIdx] = segs
-    end
-
-    -- Central polar spindle axis + north/south brass finial orbs
-    MapUI.spindleLine = makeLine(canvas, "BACKGROUND", 1.3, 0.86, 0.68, 0.30, 0.34)
-    MapUI.finials = {}
-    for i = 1, 2 do
-        local f = canvas:CreateTexture(nil, "ARTWORK")
-        f:SetTexture(TEX_STAR)
-        if f.SetBlendMode then f:SetBlendMode("ADD") end
-        f:SetSize(14, 14)
-        f:SetVertexColor(1.0, 0.84, 0.38, 0.85)
-        MapUI.finials[i] = f
-    end
-
-    -- 6 orbiting glowing brass beads gliding along the 3 armillary rings
-    MapUI.ringBeads = {}
-    for i = 1, NUM_BEADS do
-        local b = canvas:CreateTexture(nil, "ARTWORK")
-        b:SetTexture(TEX_STAR)
-        if b.SetBlendMode then b:SetBlendMode("ADD") end
-        b:SetSize(10, 10)
-        b:SetVertexColor(1.0, 0.86, 0.44, 0.82)
-        MapUI.ringBeads[i] = b
     end
 
     -- 10 ambient drifting gold/emerald/violet stardust motes
@@ -635,75 +556,11 @@ function MapUI:RenderSphere(dt)
     local canvas = self.canvas
     if not canvas then return end
     local rad = self.radius
-    local armR = self.armRadius
     local tNow = self.animTime
     local cy, sy = math.cos(self.yaw), math.sin(self.yaw)
     local cp, sp = math.cos(self.pitch), math.sin(self.pitch)
 
-    -- 1) Rotate central polar spindle axis + north/south brass finials
-    if self.spindleLine and self.spindleLine.SetStartPoint then
-        local nx, ny, nz = project3D(0, 0.72, 0, cy, sy, cp, sp, rad)
-        local sx, syP, sz = project3D(0, -0.72, 0, cy, sy, cp, sp, rad)
-        self.spindleLine:SetStartPoint("CENTER", canvas, sx, syP)
-        self.spindleLine:SetEndPoint("CENTER", canvas, nx, ny)
-        if self.finials[1] then
-            self.finials[1]:ClearAllPoints()
-            self.finials[1]:SetPoint("CENTER", canvas, "CENTER", nx, ny)
-            self.finials[1]:SetAlpha(0.55 + ((nz + 1) * 0.5) * 0.45)
-        end
-        if self.finials[2] then
-            self.finials[2]:ClearAllPoints()
-            self.finials[2]:SetPoint("CENTER", canvas, "CENTER", sx, syP)
-            self.finials[2]:SetAlpha(0.55 + ((sz + 1) * 0.5) * 0.45)
-        end
-    end
-
-    -- 2) Rotate 3 gilded brass armillary rings with true front-gold / back-bronze depth shading
-    for rIdx = 1, 3 do
-        local segs = self.arcLines[rIdx]
-        local pts = ARC_POINTS[rIdx]
-        if segs and pts then
-            local p0x, p0y, p0z = project3D(pts[1][1], pts[1][2], pts[1][3], cy, sy, cp, sp, armR)
-            for i = 1, ARC_SEGS do
-                local p1 = pts[i + 1]
-                local p1x, p1y, p1z = project3D(p1[1], p1[2], p1[3], cy, sy, cp, sp, armR)
-                local l = segs[i]
-                if l and l.SetStartPoint and l.SetEndPoint then
-                    l:SetStartPoint("CENTER", canvas, p0x, p0y)
-                    l:SetEndPoint("CENTER", canvas, p1x, p1y)
-                    local d = ((p0z + p1z) * 0.5 + 1) * 0.5
-                    if d > 0.5 then
-                        local f = (d - 0.5) * 2
-                        if l.SetThickness then l:SetThickness(1.6 + f * 1.1) end
-                        if l.SetColorTexture then l:SetColorTexture(0.96, 0.78, 0.34, 0.28 + f * 0.42) end
-                    else
-                        local f = d * 2
-                        if l.SetThickness then l:SetThickness(0.9 + f * 0.5) end
-                        if l.SetColorTexture then l:SetColorTexture(0.52, 0.38, 0.16, 0.08 + f * 0.16) end
-                    end
-                end
-                p0x, p0y, p0z = p1x, p1y, p1z
-            end
-        end
-    end
-
-    -- 3) Glide 6 brass beads along the rotating armillary rings
-    for i = 1, NUM_BEADS do
-        local b = self.ringBeads[i]
-        local spec = BEAD_SPECS[i]
-        if b and spec then
-            local bx, by, bz = ringVec(spec[1], tNow * spec[2] + spec[3])
-            local px, py, pz = project3D(bx, by, bz, cy, sy, cp, sp, armR)
-            local d = (pz + 1) * 0.5
-            local sz = 7 + d * 6
-            b:SetSize(sz, sz)
-            b:SetAlpha(0.32 + d * 0.62)
-            b:ClearAllPoints()
-            b:SetPoint("CENTER", canvas, "CENTER", px, py)
-        end
-    end
-
-    -- 4) Drift 10 ambient stardust motes in soft 3D orbit
+    -- 1) Drift 10 ambient stardust motes in soft 3D orbit
     for i = 1, NUM_MOTES do
         local m = self.motes[i]
         local spec = MOTE_SPECS[i]
@@ -858,7 +715,6 @@ function MapUI:Layout()
     if w < 100 or h < 100 then w, h = 540, 320 end
     self.layoutW, self.layoutH = w, h
     self.radius = math.min(w, h) * 0.41
-    self.armRadius = self.radius * 0.62
     if canvas.GetFrameLevel then
         self.baseLevel = canvas:GetFrameLevel() or 2
     end
