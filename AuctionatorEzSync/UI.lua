@@ -208,43 +208,78 @@ local function resolveItemLabel(entry)
 end
 
 -- Shared rich Database Validity tooltip used by AH pill, /aez top ribbon pill, and Minimap button.
-local function showValidityTooltip(owner, anchor, clickLines)
-    if not (GameTooltip and GameTooltip.SetOwner) then return end
-    GameTooltip:SetOwner(owner, anchor or "ANCHOR_BOTTOMLEFT")
-    GameTooltip:AddLine("Auctionator EzSync  v" .. AS.version, 1.0, 0.82, 0.0)
+-- If `tooltip` is already owned (e.g. LibDBIcon OnTooltipShow), populate it directly without SetOwner/Show.
+local function showValidityTooltip(owner, anchor, clickLines, existingTooltip)
+    local tt = existingTooltip or GameTooltip
+    if not tt then return end
+    if not existingTooltip then
+        if not tt.SetOwner then return end
+        tt:SetOwner(owner, anchor or "ANCHOR_BOTTOMLEFT")
+    end
+    tt:AddLine("Auctionator EzSync  v" .. AS.version, 1.0, 0.82, 0.0)
     local baseTs, isOwn = AS:FullScanBaselineAt()
     if baseTs then
         local age = AS.FmtPreciseAge(baseTs) or AS.RelAge(baseTs, true)
         local src = isOwn and "Your scan" or "Synced"
-        GameTooltip:AddDoubleLine("Full DB Scan:", AS.ClockText(baseTs, true) .. " (" .. age .. ") – " .. src, 0.82, 0.76, 0.62, 1, 1, 1)
+        tt:AddDoubleLine("Full DB Scan:", AS.ClockText(baseTs, true) .. " (" .. age .. ") – " .. src, 0.82, 0.76, 0.62, 1, 1, 1)
     else
-        GameTooltip:AddDoubleLine("Full DB Scan:", "None yet", 0.82, 0.76, 0.62, 1.0, 0.55, 0.35)
+        tt:AddDoubleLine("Full DB Scan:", "None yet", 0.82, 0.76, 0.62, 1.0, 0.55, 0.35)
     end
     local lastSync = AS:LastSyncAt()
     if lastSync then
-        GameTooltip:AddDoubleLine("Latest Sync:", AS.ClockText(lastSync, true) .. " (" .. AS.RelAge(lastSync, true) .. ")", 0.82, 0.76, 0.62, 0.52, 0.92, 0.70)
+        tt:AddDoubleLine("Latest Sync:", AS.ClockText(lastSync, true) .. " (" .. AS.RelAge(lastSync, true) .. ")", 0.82, 0.76, 0.62, 0.52, 0.92, 0.70)
     else
-        GameTooltip:AddDoubleLine("Latest Sync:", "Never", 0.82, 0.76, 0.62, 0.76, 0.70, 0.56)
+        tt:AddDoubleLine("Latest Sync:", "Never", 0.82, 0.76, 0.62, 0.76, 0.70, 0.56)
     end
     if AS.Bridge and AS.Bridge.CountRecentPrices then
         local recentTotal, recentSynced = AS.Bridge:CountRecentPrices(7200)
         local suffix = recentSynced > 0 and (" (" .. AS.FmtCount(recentSynced) .. " synced)") or ""
-        GameTooltip:AddDoubleLine("Fresh Prices (2h):", AS.FmtCount(recentTotal) .. " unique" .. suffix, 0.82, 0.76, 0.62, 0.52, 0.92, 0.70)
+        tt:AddDoubleLine("Fresh Prices (2h):", AS.FmtCount(recentTotal) .. " unique" .. suffix, 0.82, 0.76, 0.62, 0.52, 0.92, 0.70)
     end
     if AS.Transport then
         local statusText = AS.Transport:StatusLabel()
         local peers = AS.Transport:GetOnlinePeers()
-        GameTooltip:AddDoubleLine("Status:", tostring(statusText), 0.82, 0.76, 0.62, 0.95, 0.88, 0.70)
-        GameTooltip:AddDoubleLine("Online Allies:", tostring(#peers), 0.82, 0.76, 0.62, 1, 1, 1)
+        tt:AddDoubleLine("Status:", tostring(statusText), 0.82, 0.76, 0.62, 0.95, 0.88, 0.70)
+        tt:AddDoubleLine("Online Allies:", tostring(#peers), 0.82, 0.76, 0.62, 1, 1, 1)
     end
     if type(clickLines) == "table" and #clickLines > 0 then
-        GameTooltip:AddLine(" ")
+        tt:AddLine(" ")
         for i = 1, #clickLines do
             local cl = clickLines[i]
-            GameTooltip:AddLine(cl[1], cl[2] or 0.62, cl[3] or 0.80, cl[4] or 1.0)
+            tt:AddLine(cl[1], cl[2] or 0.62, cl[3] or 0.80, cl[4] or 1.0)
         end
     end
-    GameTooltip:Show()
+    if not existingTooltip and tt.Show then
+        tt:Show()
+    end
+end
+
+local function fmtCompactHistDate(d)
+    if type(d) ~= "table" then return "" end
+    local Auc = AS.GetAuctionator()
+    local day0 = Auc and Auc.Constants and Auc.Constants.SCAN_DAY_0
+    if type(d.rawDay) == "number" and type(day0) == "number" then
+        local todayDay = math.floor((time() - day0) / 86400)
+        if d.rawDay == todayDay then
+            return "Today"
+        elseif d.rawDay == todayDay - 1 then
+            return "Yesterday"
+        end
+        local ts = d.rawDay * 86400 + day0
+        if date then
+            local ok, s = pcall(date, "%d %b", ts)
+            if ok and type(s) == "string" and s ~= "" then
+                return s
+            end
+        end
+    end
+    local raw = tostring(d.date or "")
+    if raw ~= "" then
+        local stripped = raw:gsub("^[^,]+,%s*", "")
+        stripped = stripped:gsub("^(%a%a%a)%a+%s+", "%1 ")
+        return stripped
+    end
+    return d.rawDay and ("Day " .. tostring(d.rawDay)) or ""
 end
 
 local function makePillButton(parent, name, onClick)
@@ -432,11 +467,69 @@ function UI:OpenOptions()
 end
 
 ---------------------------------------------------------------------------
--- Draggable Minimap Button
+-- Draggable Minimap Button (standard LibDBIcon-1.0 + LDB, with fallback)
 ---------------------------------------------------------------------------
+local MINIMAP_CLICK_LINES = {
+    { "Left-Click: Open Auctionator EzSync", 0.62, 0.80, 1.0 },
+    { "Shift-Click: Pull missing prices now", 0.78, 0.88, 1.0 },
+    { "Right-Click: Open Options   ·   Drag: Move", 0.74, 0.72, 0.66 },
+}
+
+local function attachValidityDot(btn)
+    if not btn or btn._dot or not btn.CreateTexture then return end
+    local dotBg = btn:CreateTexture(nil, "OVERLAY", nil, 1)
+    dotBg:SetSize(9, 9)
+    dotBg:SetPoint("BOTTOMRIGHT", -3, 3)
+    dotBg:SetColorTexture(0.06, 0.05, 0.04, 0.95)
+
+    local dot = btn:CreateTexture(nil, "OVERLAY", nil, 2)
+    dot:SetSize(7, 7)
+    dot:SetPoint("CENTER", dotBg, "CENTER", 0, 0)
+    dot:SetColorTexture(0.34, 0.92, 0.54, 1)
+    btn._dot = dot
+end
+
+local function handleMinimapClick(button)
+    if button == "RightButton" then
+        UI:OpenOptions()
+    elseif IsShiftKeyDown and IsShiftKeyDown() then
+        if AS.Transport and AS.Transport.RequestSync then
+            local ok, why = AS.Transport:RequestSync()
+            if not ok then AS:Print("Sync skipped: " .. tostring(why)) end
+        end
+    else
+        UI:Toggle()
+    end
+end
+
 function UI:UpdateMinimapButton()
+    if not (AS.db and AS.db.settings) then return end
+    local show = (AS.db.settings.showMinimap ~= false)
+    if type(AS.db.settings.minimap) ~= "table" then
+        AS.db.settings.minimap = { hide = not show }
+    end
+    AS.db.settings.minimap.hide = not show
+
+    if self.ldbIcon then
+        if show then
+            if self.ldbIcon.Show then self.ldbIcon:Show("AuctionatorEzSync") end
+        else
+            if self.ldbIcon.Hide then self.ldbIcon:Hide("AuctionatorEzSync") end
+        end
+        local ldbBtn = self.ldbIcon.GetMinimapButton and self.ldbIcon:GetMinimapButton("AuctionatorEzSync") or self.minimapBtn
+        if ldbBtn then
+            self.minimapBtn = ldbBtn
+            attachValidityDot(ldbBtn)
+            if ldbBtn._dot and AS.DatabaseValidityInfo then
+                local _, r, g, b = AS:DatabaseValidityInfo()
+                ldbBtn._dot:SetColorTexture(r, g, b, 1)
+            end
+        end
+        return
+    end
+
     local btn = self.minimapBtn
-    if not btn or not AS.db or not AS.db.settings then return end
+    if not btn then return end
     local mm = rawget(_G, "Minimap")
     if mm then
         local angle = math.rad(tonumber(AS.db.settings.minimapAngle) or 208)
@@ -448,7 +541,7 @@ function UI:UpdateMinimapButton()
         local _, r, g, b = AS:DatabaseValidityInfo()
         btn._dot:SetColorTexture(r, g, b, 1)
     end
-    btn:SetShown(AS.db.settings.showMinimap ~= false)
+    btn:SetShown(show)
 end
 
 function UI:SetMinimapShown(shown)
@@ -458,7 +551,12 @@ function UI:SetMinimapShown(shown)
         pcall(self.minimapSetting.SetValue, self.minimapSetting, flag)
     end
     AS.db.settings.showMinimap = flag
-    if not self.minimapBtn then
+    if type(AS.db.settings.minimap) ~= "table" then
+        AS.db.settings.minimap = { hide = not flag }
+    else
+        AS.db.settings.minimap.hide = not flag
+    end
+    if not self.minimapBtn and not self.ldbIcon then
         self:CreateMinimapButton()
     else
         self:UpdateMinimapButton()
@@ -466,10 +564,48 @@ function UI:SetMinimapShown(shown)
 end
 
 function UI:CreateMinimapButton()
-    if self.minimapBtn then
+    if self.minimapBtn or self.ldbIcon then
         self:UpdateMinimapButton()
         return self.minimapBtn
     end
+
+    local libStub = rawget(_G, "LibStub")
+    local ldb = libStub and libStub("LibDataBroker-1.1", true) or nil
+    local ldbIcon = libStub and libStub("LibDBIcon-1.0", true) or nil
+    if ldb and ldbIcon and ldb.NewDataObject and ldbIcon.Register then
+        if AS.db and AS.db.settings then
+            if type(AS.db.settings.minimap) ~= "table" then
+                AS.db.settings.minimap = { hide = (AS.db.settings.showMinimap == false) }
+            else
+                AS.db.settings.minimap.hide = (AS.db.settings.showMinimap == false)
+            end
+        end
+        local dataObj = self.ldbObject or ldb:NewDataObject("AuctionatorEzSync", {
+            type = "launcher",
+            label = "Auctionator EzSync",
+            icon = TEX_MINIMAP_ICON,
+            OnClick = function(_, button)
+                handleMinimapClick(button)
+            end,
+            OnTooltipShow = function(tt)
+                showValidityTooltip(nil, nil, MINIMAP_CLICK_LINES, tt)
+            end,
+        })
+        self.ldbObject = dataObj
+        self.ldbIcon = ldbIcon
+        if not ldbIcon.IsRegistered or not ldbIcon:IsRegistered("AuctionatorEzSync") then
+            ldbIcon:Register("AuctionatorEzSync", dataObj, AS.db and AS.db.settings and AS.db.settings.minimap or {})
+        end
+        local ldbBtn = ldbIcon.GetMinimapButton and ldbIcon:GetMinimapButton("AuctionatorEzSync") or nil
+        if ldbBtn then
+            self.minimapBtn = ldbBtn
+            attachValidityDot(ldbBtn)
+        end
+        self:UpdateMinimapButton()
+        return self.minimapBtn
+    end
+
+    -- Fallback for headless environments without LibDBIcon-1.0 loaded
     local mm = rawget(_G, "Minimap")
     if not mm then return nil end
 
@@ -498,16 +634,7 @@ function UI:CreateMinimapButton()
     border:SetSize(54, 54)
     border:SetPoint("TOPLEFT", 0, 0)
 
-    local dotBg = btn:CreateTexture(nil, "OVERLAY", nil, 1)
-    dotBg:SetSize(9, 9)
-    dotBg:SetPoint("BOTTOMRIGHT", -3, 3)
-    dotBg:SetColorTexture(0.06, 0.05, 0.04, 0.95)
-
-    local dot = btn:CreateTexture(nil, "OVERLAY", nil, 2)
-    dot:SetSize(7, 7)
-    dot:SetPoint("CENTER", dotBg, "CENTER", 0, 0)
-    dot:SetColorTexture(0.34, 0.92, 0.54, 1)
-    btn._dot = dot
+    attachValidityDot(btn)
 
     if btn.SetHighlightTexture then
         btn:SetHighlightTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight")
@@ -537,24 +664,11 @@ function UI:CreateMinimapButton()
     end)
 
     btn:SetScript("OnClick", function(_, button)
-        if button == "RightButton" then
-            UI:OpenOptions()
-        elseif IsShiftKeyDown and IsShiftKeyDown() then
-            if AS.Transport and AS.Transport.RequestSync then
-                local ok, why = AS.Transport:RequestSync()
-                if not ok then AS:Print("Sync skipped: " .. tostring(why)) end
-            end
-        else
-            UI:Toggle()
-        end
+        handleMinimapClick(button)
     end)
 
     btn:SetScript("OnEnter", function(selfBtn)
-        showValidityTooltip(selfBtn, "ANCHOR_LEFT", {
-            { "Left-Click: Open Auctionator EzSync", 0.62, 0.80, 1.0 },
-            { "Shift-Click: Pull missing prices now", 0.78, 0.88, 1.0 },
-            { "Right-Click: Open Options   ·   Drag: Move", 0.74, 0.72, 0.66 },
-        })
+        showValidityTooltip(selfBtn, "ANCHOR_LEFT", MINIMAP_CLICK_LINES)
     end)
     btn:SetScript("OnLeave", function()
         if GameTooltip and GameTooltip.Hide then GameTooltip:Hide() end
@@ -1009,7 +1123,7 @@ function UI:RefreshLookupView()
                 local lo = tonumber(d.minSeen) or tonumber(d.maxSeen) or 0
                 local hi = tonumber(d.maxSeen) or lo
                 if hi < lo then hi = lo end
-                hRow._date:SetText(tostring(d.date or ("Day " .. tostring(d.rawDay or i))))
+                hRow._date:SetText(fmtCompactHistDate(d))
                 hRow._low:SetText(fmtMoney(lo))
                 hRow._high:SetText(hi > lo and ("– " .. fmtMoney(hi)) or "|cff8c7e64(steady)|r")
                 hRow._qty:SetText(d.available and ("x" .. AS.FmtCount(d.available)) or "–")
@@ -1939,7 +2053,7 @@ function UI:Create()
     hColDate:SetText("DATE")
 
     local hColSpan = histPane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    hColSpan:SetPoint("TOPLEFT", 96, -24)
+    hColSpan:SetPoint("TOPLEFT", 86, -24)
     hColSpan:SetTextColor(0.74, 0.64, 0.44, 1)
     hColSpan:SetText("DAILY RANGE")
 
@@ -1949,7 +2063,7 @@ function UI:Create()
     hColLow:SetText("LOW")
 
     local hColHigh = histPane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    hColHigh:SetPoint("TOPRIGHT", -66, -24)
+    hColHigh:SetPoint("TOPRIGHT", -64, -24)
     hColHigh:SetTextColor(0.74, 0.64, 0.44, 1)
     hColHigh:SetText("HIGH")
 
@@ -1966,17 +2080,15 @@ function UI:Create()
 
         local dTxt = hRow:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
         dTxt:SetPoint("LEFT", 2, 0)
-        dTxt:SetWidth(82)
+        dTxt:SetWidth(72)
         if dTxt.SetJustifyH then dTxt:SetJustifyH("LEFT") end
+        if dTxt.SetWordWrap then dTxt:SetWordWrap(false) end
         dTxt:SetTextColor(0.92, 0.86, 0.72, 1)
-
-        local lowTxt = hRow:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        lowTxt:SetPoint("RIGHT", -158, 0)
 
         local track = CreateFrame("Frame", nil, hRow)
         track:SetHeight(7)
-        track:SetPoint("LEFT", 88, 0)
-        track:SetPoint("RIGHT", lowTxt, "LEFT", -12, 0)
+        track:SetPoint("LEFT", 78, 0)
+        track:SetPoint("RIGHT", -252, 0)
         local trackBg = track:CreateTexture(nil, "BACKGROUND")
         trackBg:SetAllPoints(track)
         trackBg:SetColorTexture(0.10, 0.08, 0.06, 0.85)
@@ -1986,11 +2098,23 @@ function UI:Create()
         bar:SetWidth(12)
         bar:SetColorTexture(0.88, 0.70, 0.30, 0.90)
 
+        local lowTxt = hRow:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        lowTxt:SetPoint("RIGHT", -158, 0)
+        lowTxt:SetWidth(86)
+        if lowTxt.SetJustifyH then lowTxt:SetJustifyH("RIGHT") end
+        if lowTxt.SetWordWrap then lowTxt:SetWordWrap(false) end
+
         local highTxt = hRow:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        highTxt:SetPoint("RIGHT", -58, 0)
+        highTxt:SetPoint("RIGHT", -56, 0)
+        highTxt:SetWidth(94)
+        if highTxt.SetJustifyH then highTxt:SetJustifyH("RIGHT") end
+        if highTxt.SetWordWrap then highTxt:SetWordWrap(false) end
 
         local qtyTxt = hRow:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
         qtyTxt:SetPoint("RIGHT", -2, 0)
+        qtyTxt:SetWidth(48)
+        if qtyTxt.SetJustifyH then qtyTxt:SetJustifyH("RIGHT") end
+        if qtyTxt.SetWordWrap then qtyTxt:SetWordWrap(false) end
         qtyTxt:SetTextColor(0.80, 0.74, 0.60, 1)
 
         hRow._date, hRow._track, hRow._bar, hRow._low, hRow._high, hRow._qty =

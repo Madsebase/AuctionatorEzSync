@@ -3018,14 +3018,17 @@ def test_17_v100_ui_lookup_wisps_and_sync_abort():
         Auctionator.Database.GetPriceHistory = function(_self, dbKey)
             if dbKey == "13468" then
                 return {
-                    { date = "01 Jan", rawDay = 10, minSeen = 470000, maxSeen = 500000, available = 14 },
-                    { date = "31 Dec", rawDay = 9,  minSeen = 400000, maxSeen = 420000, available = 9  },
-                    { date = "30 Dec", rawDay = 8,  minSeen = 360000, maxSeen = 380000, available = 11 },
+                    { date = "Today", rawDay = 1, minSeen = 470000, maxSeen = 500000, available = 14 },
+                    { date = "Tuesday, December 31", rawDay = 0, minSeen = 400000, maxSeen = 420000, available = 9 },
+                    { date = "Wednesday, December 30", rawDay = -1, minSeen = 360000, maxSeen = 380000, available = 11 },
+                    { date = "Monday, December 28", minSeen = 350000, maxSeen = 370000, available = 7 },
                 }
             end
             return {}
         end
     """)
+    import datetime as _dt
+    ug.date = lambda fmt, ts=None: _dt.datetime.fromtimestamp(int(ts if ts is not None else t_now), _dt.timezone.utc).strftime(str(fmt))
 
     uns.UI.SelectTab(uns.UI, "lookup")
     uns.UI.SetLookupQuery(uns.UI, "Black Lotus")
@@ -3033,7 +3036,19 @@ def test_17_v100_ui_lookup_wisps_and_sync_abort():
     vs7_lotus = uns.UI.lookupRows[1]._vs7.GetText(uns.UI.lookupRows[1]._vs7)
     assert vs7_lotus == "+25%" and "|cff" not in vs7_lotus, f"Expected neutral '+25%' without color codes, got '{vs7_lotus}'"
     assert uns.UI.histRows[1].IsShown(uns.UI.histRows[1]) is True
-    assert uns.UI.histRows[1]._date.GetText(uns.UI.histRows[1]._date) == "01 Jan"
+    assert uns.UI.histRows[1]._date.GetText(uns.UI.histRows[1]._date) == "Today", (
+        f"Expected 'Today', got '{uns.UI.histRows[1]._date.GetText(uns.UI.histRows[1]._date)}'"
+    )
+    assert uns.UI.histRows[2]._date.GetText(uns.UI.histRows[2]._date) == "Yesterday", (
+        f"Expected 'Yesterday', got '{uns.UI.histRows[2]._date.GetText(uns.UI.histRows[2]._date)}'"
+    )
+    expected_d3 = _dt.datetime.fromtimestamp(int((t_now - 86400) - 86400), _dt.timezone.utc).strftime("%d %b")
+    assert uns.UI.histRows[3]._date.GetText(uns.UI.histRows[3]._date) == expected_d3, (
+        f"Expected '{expected_d3}', got '{uns.UI.histRows[3]._date.GetText(uns.UI.histRows[3]._date)}'"
+    )
+    assert uns.UI.histRows[4]._date.GetText(uns.UI.histRows[4]._date) == "Dec 28", (
+        f"Expected 'Dec 28' for stripped weekday string, got '{uns.UI.histRows[4]._date.GetText(uns.UI.histRows[4]._date)}'"
+    )
     assert uns.UI.histRows[1]._qty.GetText(uns.UI.histRows[1]._qty) == "x14"
 
     # Also test falling item (-20%) is strictly neutral (no color codes) via /aez lookup slash command
@@ -3041,7 +3056,62 @@ def test_17_v100_ui_lookup_wisps_and_sync_abort():
     vs7_arc = uns.UI.lookupRows[1]._vs7.GetText(uns.UI.lookupRows[1]._vs7)
     assert vs7_arc == "-20%" and "|cff" not in vs7_arc, f"Expected neutral '-20%' without color codes, got '{vs7_arc}'"
 
-    print("  OK: X1 sync abort, pinned wisps + colored leylines, 3-step welcome, native Options, Validity Pill, & Market Lookup verified!")
+    # 5) LibDBIcon-1.0 + LibDataBroker-1.1 standard minimap registration path
+    lp = make_peer("BrokerTester", now_ts=t_now)
+    lg = lp["lua"].globals()
+    lp["lua"].execute("""
+        _ldb_calls = { registered = nil, shown = 0, hidden = 0, obj = nil, db = nil }
+        local ldbBtn = CreateFrame("Button", "LibDBIcon10_AuctionatorEzSync", UIParent)
+        local fakeLDB = {
+            NewDataObject = function(_s, name, obj)
+                _ldb_calls.objName = name
+                _ldb_calls.obj = obj
+                return obj
+            end,
+        }
+        local fakeIcon = {
+            Register = function(_s, name, obj, db)
+                _ldb_calls.registered = name
+                _ldb_calls.obj = obj
+                _ldb_calls.db = db
+            end,
+            IsRegistered = function(_s, name) return _ldb_calls.registered == name end,
+            GetMinimapButton = function(_s, _name) return ldbBtn end,
+            Show = function(_s, _name) _ldb_calls.shown = _ldb_calls.shown + 1; ldbBtn:Show() end,
+            Hide = function(_s, _name) _ldb_calls.hidden = _ldb_calls.hidden + 1; ldbBtn:Hide() end,
+        }
+        LibStub = function(name, _silent)
+            if name == "LibDataBroker-1.1" then return fakeLDB end
+            if name == "LibDBIcon-1.0" then return fakeIcon end
+            return nil
+        end
+    """)
+    lp["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    lp["fire_event"]("PLAYER_LOGIN")
+    lns = lp["ns"]
+    calls = lg._ldb_calls
+    assert calls.registered == "AuctionatorEzSync", f"Expected LibDBIcon register, got {calls.registered}"
+    assert calls.obj.type == "launcher" and "MinimapIcon" in str(calls.obj.icon)
+    assert lns.db.settings.minimap.hide is False
+    assert lns.UI.minimapBtn._dot is not None, "Expected validity status dot attached to LibDBIcon button!"
+    # OnTooltipShow must populate the passed tooltip WITHOUT calling SetOwner/Show on it
+    tt_events = []
+    fake_tt = lp["lua"].table(
+        SetOwner=lambda *_a: tt_events.append("SetOwner"),
+        Show=lambda *_a: tt_events.append("Show"),
+        AddLine=lambda _s, txt, *_a: tt_events.append(("Line", str(txt))),
+        AddDoubleLine=lambda _s, l, r, *_a: tt_events.append(("Double", str(l), str(r))),
+    )
+    calls.obj.OnTooltipShow(fake_tt)
+    assert "SetOwner" not in tt_events and "Show" not in tt_events, f"OnTooltipShow should not call SetOwner/Show: {tt_events}"
+    assert any(isinstance(e, tuple) and e[0] == "Double" and e[1] == "Full DB Scan:" for e in tt_events)
+    # Toggle visibility via SetMinimapShown keeps minimap.hide and LibDBIcon Hide/Show in sync
+    lns.UI.SetMinimapShown(lns.UI, False)
+    assert lns.db.settings.minimap.hide is True and calls.hidden >= 1
+    lns.UI.SetMinimapShown(lns.UI, True)
+    assert lns.db.settings.minimap.hide is False and calls.shown >= 1
+
+    print("  OK: X1 sync abort, pinned wisps + colored leylines, 3-step welcome, native Options, Validity Pill, Market Lookup & LibDBIcon verified!")
 
 
 def main():

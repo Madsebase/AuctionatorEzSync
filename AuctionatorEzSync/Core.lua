@@ -154,6 +154,7 @@ AS.defaults = {
         mode = "auto",        -- "auto" (BNet->Realm->Guild) | "bnet" | "guild" | "off"
         showMinimap = true,
         minimapAngle = 208,
+        minimap = { hide = false },
         showAHBadge = true,
         preciseTooltipAge = true,
         chatSyncAlerts = false,
