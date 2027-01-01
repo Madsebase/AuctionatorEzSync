@@ -9,7 +9,7 @@
 ## X-Wago-ID: QKyBZEG7
 ## Dependencies: Auctionator
 ## SavedVariables: AuctionatorEzSyncDB
-## IconTexture: Interface\Icons\INV_Misc_Coin_02
+## IconTexture: Interface\AddOns\AuctionatorEzSync\Media\MinimapIcon
 ## AddonCompartmentFunc: AuctionatorEzSync_OnCompartmentClick
 ## Category: Auction House
 

@@ -19,7 +19,10 @@ local Bridge = {
     tooltipHooked = false,
     eventBusHooked = false,
     fullScanActive = false,
+    abortedSyncOnScan = false,
     overridesHydrated = false,
+    itemInfoCache = {},     -- itemID -> { name, lower, icon, quality, link }
+    itemLoadRequested = {}, -- itemID -> true
 }
 AS.Bridge = Bridge
 
@@ -233,6 +236,10 @@ local function processScanBody(itemIndexes, isExplicitFull)
         Bridge.lastScanFinishedAt = now()
         local m = AS:Metrics()
         if m and isFull then
+            if AS.Transport and AS.Transport.AbortActiveSync then
+                AS.Transport:AbortActiveSync("fullscan_done")
+            end
+            Bridge.abortedSyncOnScan = false
             Bridge.sessionScans = Bridge.sessionScans + 1
             m.localFullScans = (m.localFullScans or 0) + 1
             m.lastLocalScanAt = scanTs
@@ -356,7 +363,8 @@ function Bridge:AttachTooltipHook()
 
     local origAddAge = tt.AddAuctionAgeTip
     tt.AddAuctionAgeTip = function(tooltipFrame, auctionAge, auctionPrice, showUnknown)
-        if (auctionAge == 0 or auctionAge == 1) and activeTooltipDBKey and tooltipFrame and tooltipFrame.AddDoubleLine then
+        local ezPrecise = not (AS.db and AS.db.settings and AS.db.settings.preciseTooltipAge == false)
+        if ezPrecise and (auctionAge == 0 or auctionAge == 1) and activeTooltipDBKey and tooltipFrame and tooltipFrame.AddDoubleLine then
             local cfg = Auc.Config
             local enabled = true
             if type(cfg) == "table" and type(cfg.Get) == "function" and type(cfg.Options) == "table" and cfg.Options.AUCTION_AGE_TOOLTIPS then
@@ -414,10 +422,23 @@ function Bridge:AttachEventBusHook()
         ReceiveEvent = function(_, eventName)
             if startEvents[eventName] then
                 Bridge.fullScanActive = true
+                if not AS:IsNeutralAH() and AS.Transport and AS.Transport.AbortActiveSync then
+                    Bridge.abortedSyncOnScan = AS.Transport:AbortActiveSync("fullscan_start") or false
+                end
             elseif failEvents[eventName] then
                 Bridge.fullScanActive = false
+                if Bridge.abortedSyncOnScan then
+                    Bridge.abortedSyncOnScan = false
+                    if AS.Transport and AS.Transport.SchedulePeerSync then
+                        AS.Transport:SchedulePeerSync(nil, 5.0)
+                    end
+                end
             elseif completeEvents[eventName] then
                 Bridge.fullScanActive = false
+                Bridge.abortedSyncOnScan = false
+                if not AS:IsNeutralAH() and AS.Transport and AS.Transport.AbortActiveSync then
+                    AS.Transport:AbortActiveSync("fullscan_complete")
+                end
                 if AS.HasAsyncJob and AS:HasAsyncJob("scan") then return end
                 local m = AS:Metrics()
                 if m and not AS:IsNeutralAH() then
@@ -645,6 +666,9 @@ function Bridge:ApplyPeerRecords(sender, records, opts)
         return 0
     end
     local skipCheck = type(opts) == "table" and opts.trusted == true
+    if self.fullScanActive and not skipCheck then
+        return 0
+    end
     local Auc = AS.GetAuctionator()
     local adb = Auc and Auc.Database
     if not adb or type(adb.SetPrice) ~= "function" then
@@ -659,7 +683,10 @@ function Bridge:ApplyPeerRecords(sender, records, opts)
     local todayDay = getScanDay(t)
     local todayStr = todayDay and tostring(todayDay) or nil
     local m = AS:Metrics()
-    local baseTs = m and math.max(m.lastLocalScanAt or 0, m.dbBaselineTs or 0) or 0
+    local ownScanTs = (m and m.lastLocalScanAt) or 0
+    local ownScanRecent = (not skipCheck) and ownScanTs > 0 and ownScanTs <= t and (t - ownScanTs) <= 900
+    local ownScanFloorTs = ownScanRecent and (math.floor(ownScanTs / 60) * 60) or 0
+    local baseTs = m and math.max(ownScanTs, m.dbBaselineTs or 0) or 0
     local baseOwn = (m and m.dbBaselineOwn) or ((m and (m.lastLocalScanAt or 0) >= baseTs and (m.lastLocalScanAt or 0) > 0) or false)
     local baseValid = baseTs > 0 and baseTs <= t and (t - baseTs) <= maxAge
     local baseDay = baseValid and getScanDay(baseTs) or nil
@@ -677,7 +704,10 @@ function Bridge:ApplyPeerRecords(sender, records, opts)
                 local dbKey = Codec.FormatDBKey(r.id, r.keyKind or 0, r.keyExtra)
                 local meta = self.localMeta[dbKey]
                 local accept = true
-                if meta then
+                if ownScanRecent and ts < ownScanFloorTs then
+                    -- Reject pre-scan prices (including sold-out items absent from our fresh Full Scan).
+                    accept = false
+                elseif meta then
                     if meta.own and ts <= (meta.ts + OWN_GRACE_SECONDS) then
                         accept = false
                     elseif not meta.own and ts <= meta.ts then
@@ -845,6 +875,11 @@ function Bridge:ApplyPeerRecords(sender, records, opts)
                     end
                     if updated then
                         if AS.Transport and AS.Transport.InvalidateDigest then AS.Transport:InvalidateDigest() end
+                        if AS.db and AS.db.settings and AS.db.settings.chatSyncAlerts == true then
+                            local ageLbl = AS.FmtPreciseAge(m.dbBaselineTs) or "just now"
+                            local cntLbl = AS.FmtCount((m.dbBaselineItems and m.dbBaselineItems > 0) and m.dbBaselineItems or b.applied)
+                            AS:Print(string.format("Database refreshed via ally sync (%s items, scanned %s).", cntLbl, ageLbl))
+                        end
                         AS:Fire("STATS_UPDATED")
                     end
                 end
@@ -869,6 +904,351 @@ function Bridge:ApplyPeerRecords(sender, records, opts)
         AS:Fire("STATS_UPDATED")
     end
     return applied
+end
+
+---------------------------------------------------------------------------
+-- Out-in-the-world Market Lookup search & historical fluctuation summary
+---------------------------------------------------------------------------
+local bridgeSuffixMap = nil
+local bridgeSuffixCount = 0
+
+function Bridge:ResolveSuffixName(index)
+    if type(index) ~= "number" then return nil end
+    local Auc = AS.GetAuctionator()
+    local utils = Auc and Auc.Utilities
+    if utils and type(utils.SuffixesToLabel) == "table" then
+        if not bridgeSuffixMap or bridgeSuffixCount == 0 then
+            bridgeSuffixMap = {}
+            bridgeSuffixCount = 0
+            for suf, idx in pairs(utils.SuffixesToLabel) do
+                if type(suf) == "string" and suf ~= "" and type(idx) == "number" then
+                    bridgeSuffixMap[idx] = suf
+                    bridgeSuffixCount = bridgeSuffixCount + 1
+                end
+            end
+        end
+        if bridgeSuffixMap and bridgeSuffixMap[index] then
+            return bridgeSuffixMap[index]
+        end
+    end
+    if utils and type(utils.SuffixLabels) == "table" and type(utils.SuffixLabels[index]) == "string" then
+        return utils.SuffixLabels[index]
+    end
+    return nil
+end
+
+function Bridge:ResolveItemInfo(itemID)
+    if type(itemID) ~= "number" or itemID <= 0 then return nil end
+    local cached = self.itemInfoCache[itemID]
+    if cached and cached.name then return cached end
+
+    local name, link, quality, icon
+    if C_Item and C_Item.GetItemInfo then
+        local ok, n, l, q, _, _, _, _, _, _, tex = pcall(C_Item.GetItemInfo, itemID)
+        if ok and type(n) == "string" and n ~= "" and not AS.IsSecret(n) then
+            name, link, quality, icon = n, l, q, tex
+        end
+    end
+    if not name and C_Item and C_Item.GetItemNameByID then
+        local ok, n = pcall(C_Item.GetItemNameByID, itemID)
+        if ok and type(n) == "string" and n ~= "" and not AS.IsSecret(n) then name = n end
+    end
+    if quality == nil and C_Item and C_Item.GetItemQualityByID then
+        local ok, q = pcall(C_Item.GetItemQualityByID, itemID)
+        if ok and type(q) == "number" then quality = q end
+    end
+    if not icon and C_Item and C_Item.GetItemInfoInstant then
+        local ok, _, _, _, _, tex = pcall(C_Item.GetItemInfoInstant, itemID)
+        if ok and tex then icon = tex end
+    end
+
+    if name then
+        local info = {
+            name = name,
+            lower = name:lower(),
+            link = (type(link) == "string" and not AS.IsSecret(link)) and link or nil,
+            quality = type(quality) == "number" and quality or nil,
+            icon = icon,
+        }
+        self.itemInfoCache[itemID] = info
+        return info
+    end
+
+    if not self.itemLoadRequested[itemID] and C_Item and C_Item.RequestLoadItemDataByID then
+        self.itemLoadRequested[itemID] = true
+        pcall(C_Item.RequestLoadItemDataByID, itemID)
+    end
+    if icon then
+        return { name = nil, lower = nil, link = nil, quality = quality, icon = icon }
+    end
+    return nil
+end
+
+function Bridge:BuildLookupRow(dbKey, entry, adb)
+    local id, keyKind, keyExtra = Codec.ParseDBKey(dbKey)
+    if not id or type(entry) ~= "table" or type(entry.m) ~= "number" or entry.m <= 0 then
+        return nil
+    end
+    local info = self:ResolveItemInfo(id)
+    local baseName = (info and info.name) or ("Item #" .. tostring(id))
+    local variantTag = nil
+    if keyKind == 1 then
+        variantTag = self:ResolveSuffixName(keyExtra) or ("Random #" .. tostring(keyExtra or 0))
+    elseif keyKind == 2 then
+        variantTag = "ilvl " .. tostring(keyExtra or 0)
+    end
+    local fullLower = ((info and info.lower) or baseName:lower())
+        .. (variantTag and (" " .. variantTag:lower()) or "")
+
+    local price = math.floor(entry.m)
+    local mean7 = nil
+    if adb and adb.GetMeanPrice then
+        local okM, valM = pcall(adb.GetMeanPrice, adb, dbKey, 7)
+        if okM and type(valM) == "number" and valM > 0 then mean7 = math.floor(valM) end
+    end
+    local pctVs7d = nil
+    if mean7 and mean7 > 0 then
+        pctVs7d = ((price - mean7) / mean7) * 100
+    end
+    local ageDays = nil
+    if adb and adb.GetPriceAge then
+        local okA, valA = pcall(adb.GetPriceAge, adb, dbKey)
+        if okA and type(valA) == "number" then ageDays = valA end
+    end
+    local scanTs = self:GetItemScanTimestamp(dbKey, ageDays)
+    local meta = self.localMeta[dbKey]
+
+    return {
+        dbKey = dbKey,
+        id = id,
+        keyKind = keyKind or 0,
+        keyExtra = keyExtra,
+        name = baseName,
+        hasRealName = (info and info.name ~= nil) or false,
+        variantTag = variantTag,
+        fullLower = fullLower,
+        icon = info and info.icon or nil,
+        quality = info and info.quality or nil,
+        link = info and info.link or nil,
+        price = price,
+        mean7 = mean7,
+        pctVs7d = pctVs7d,
+        ageDays = ageDays,
+        scanTs = scanTs,
+        isOwn = (meta and meta.own == true) or false,
+    }
+end
+
+function Bridge:SearchDatabaseAsync(rawQuery, maxResults, callback)
+    if type(callback) ~= "function" then return end
+    local cap = maxResults or 80
+    local q = tostring(rawQuery or "")
+    -- Extract item ID or clean bracketed name if user pasted/Shift-clicked a hyperlink.
+    local linkID = tonumber(q:match("|Hitem:(%d+)"))
+    local bracketName = q:match("|h%[(.-)%]|h")
+    if bracketName and bracketName ~= "" then
+        q = bracketName
+    end
+    q = q:gsub("^%s+", ""):gsub("%s+$", ""):lower()
+    local exactID = linkID or tonumber(q:match("^#?(%d+)$"))
+    local words = {}
+    for w in q:gmatch("%S+") do
+        words[#words + 1] = w
+    end
+
+    local function runSearch()
+        local Auc = AS.GetAuctionator()
+        local adb = Auc and Auc.Database
+        local rawDb = adb and adb.db
+        if type(rawDb) ~= "table" then
+            callback({}, 0)
+            return
+        end
+
+        local matches = {}
+        local totalMatched = 0
+        local nIter = 0
+
+        if #words == 0 and not exactID then
+            -- Default view when query is empty: show freshest known/synced items first.
+            local seen = {}
+            for i = 1, #self.recentPrices do
+                local rp = self.recentPrices[i]
+                if rp and rp.dbKey and not seen[rp.dbKey] and rawDb[rp.dbKey] then
+                    seen[rp.dbKey] = true
+                    local row = self:BuildLookupRow(rp.dbKey, rawDb[rp.dbKey], adb)
+                    if row then matches[#matches + 1] = row end
+                end
+            end
+            for dbKey in pairs(self.localMeta) do
+                if #matches >= cap * 2 then break end
+                if not seen[dbKey] and rawDb[dbKey] then
+                    seen[dbKey] = true
+                    local row = self:BuildLookupRow(dbKey, rawDb[dbKey], adb)
+                    if row then matches[#matches + 1] = row end
+                end
+                nIter = nIter + 1
+                if nIter % 350 == 0 then AS.MaybeYield() end
+            end
+            if #matches < cap then
+                for dbKey, entry in pairs(rawDb) do
+                    if #matches >= cap then break end
+                    if not seen[dbKey] then
+                        local row = self:BuildLookupRow(dbKey, entry, adb)
+                        if row then matches[#matches + 1] = row end
+                    end
+                    nIter = nIter + 1
+                    if nIter % 350 == 0 then AS.MaybeYield() end
+                end
+            end
+            table.sort(matches, function(a, b)
+                local ta, tb = a.scanTs or 0, b.scanTs or 0
+                if ta ~= tb then return ta > tb end
+                local aa, ab = a.ageDays or 999, b.ageDays or 999
+                if aa ~= ab then return aa < ab end
+                return a.id < b.id
+            end)
+            totalMatched = #matches
+            if #matches > cap then
+                for i = #matches, cap + 1, -1 do matches[i] = nil end
+            end
+            callback(matches, totalMatched)
+            return
+        end
+
+        for dbKey, entry in pairs(rawDb) do
+            if type(entry) == "table" and type(entry.m) == "number" and entry.m > 0 then
+                local id, keyKind, keyExtra = Codec.ParseDBKey(dbKey)
+                if id then
+                    local hit = false
+                    if exactID and id == exactID then
+                        hit = true
+                    else
+                        local info = self:ResolveItemInfo(id)
+                        local baseLow = info and info.lower
+                        local sufLow = nil
+                        if keyKind == 1 then
+                            local s = self:ResolveSuffixName(keyExtra)
+                            if s then sufLow = s:lower() end
+                        elseif keyKind == 2 and keyExtra then
+                            sufLow = "ilvl " .. tostring(keyExtra)
+                        end
+                        if baseLow or sufLow then
+                            local hay = (baseLow or ("item #" .. tostring(id))) .. (sufLow and (" " .. sufLow) or "")
+                            hit = true
+                            for wi = 1, #words do
+                                if not hay:find(words[wi], 1, true) then
+                                    hit = false
+                                    break
+                                end
+                            end
+                        end
+                    end
+                    if hit then
+                        totalMatched = totalMatched + 1
+                        if #matches < 250 then
+                            local row = self:BuildLookupRow(dbKey, entry, adb)
+                            if row then matches[#matches + 1] = row end
+                        end
+                    end
+                end
+            end
+            nIter = nIter + 1
+            if nIter % 350 == 0 then AS.MaybeYield() end
+        end
+
+        table.sort(matches, function(a, b)
+            local aExact = (a.fullLower == q) and 1 or 0
+            local bExact = (b.fullLower == q) and 1 or 0
+            if aExact ~= bExact then return aExact > bExact end
+            local aPref = (a.fullLower:sub(1, #q) == q) and 1 or 0
+            local bPref = (b.fullLower:sub(1, #q) == q) and 1 or 0
+            if aPref ~= bPref then return aPref > bPref end
+            local ta, tb = a.scanTs or 0, b.scanTs or 0
+            if ta ~= tb then return ta > tb end
+            local aa, ab = a.ageDays or 999, b.ageDays or 999
+            if aa ~= ab then return aa < ab end
+            if a.name ~= b.name then return a.name < b.name end
+            return a.dbKey < b.dbKey
+        end)
+
+        if #matches > cap then
+            for i = #matches, cap + 1, -1 do matches[i] = nil end
+        end
+        callback(matches, totalMatched)
+    end
+
+    if AS.USE_ASYNC and not coroutine.running() then
+        AS:RunAsync("lookup_search", runSearch)
+    else
+        runSearch()
+    end
+end
+
+function Bridge:GetItemHistorySummary(dbKey)
+    if type(dbKey) ~= "string" then return nil end
+    local Auc = AS.GetAuctionator()
+    local adb = Auc and Auc.Database
+    local rawDb = adb and adb.db
+    local entry = rawDb and rawDb[dbKey]
+    if type(entry) ~= "table" then return nil end
+
+    local row = self:BuildLookupRow(dbKey, entry, adb)
+    if not row then return nil end
+
+    local history = {}
+    if adb.GetPriceHistory then
+        local okH, resH = pcall(adb.GetPriceHistory, adb, dbKey)
+        if okH and type(resH) == "table" then
+            history = resH
+        end
+    end
+    if #history == 0 and type(entry.h) == "table" then
+        local days = {}
+        for dayKey in pairs(entry.h) do
+            local dn = tonumber(dayKey)
+            if dn then days[#days + 1] = dn end
+        end
+        table.sort(days, function(a, b) return a > b end)
+        local day0 = (Auc.Constants and Auc.Constants.SCAN_DAY_0) or 0
+        for i = 1, #days do
+            local dn = days[i]
+            local dk = tostring(dn)
+            local hi = entry.h[dk]
+            local lo = (type(entry.l) == "table" and entry.l[dk]) or hi
+            local av = type(entry.a) == "table" and entry.a[dk] or nil
+            history[#history + 1] = {
+                date = date("%d %b", dn * 86400 + day0),
+                rawDay = dn,
+                minSeen = lo,
+                maxSeen = hi,
+                available = av,
+            }
+        end
+    end
+
+    local allMin, allMax = nil, nil
+    for i = 1, #history do
+        local h = history[i]
+        local lo = tonumber(h.minSeen) or tonumber(h.maxSeen) or 0
+        local hi = tonumber(h.maxSeen) or lo
+        if lo > 0 and (not allMin or lo < allMin) then allMin = lo end
+        if hi > 0 and (not allMax or hi > allMax) then allMax = hi end
+    end
+    if not allMin or row.price < allMin then allMin = row.price end
+    if not allMax or row.price > allMax then allMax = row.price end
+
+    local mean14 = nil
+    if adb.GetMeanPrice then
+        local ok14, v14 = pcall(adb.GetMeanPrice, adb, dbKey, 14)
+        if ok14 and type(v14) == "number" and v14 > 0 then mean14 = math.floor(v14) end
+    end
+
+    row.mean14 = mean14
+    row.allMin = allMin
+    row.allMax = allMax
+    row.history = history
+    return row
 end
 
 local function ensureAttached()

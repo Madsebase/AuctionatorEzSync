@@ -1,18 +1,38 @@
 -- AuctionatorEzSync: authentic WoW: Forever / Classic Azeroth UI.
--- Movable, resizable (bottom-right grip), scalable (0.70 - 1.50), with 3 tabs:
---   1. Leyline Web (Arcane astrolabe trade mind-map)
---   2. Live Feed (session cards, online peers, activity log)
---   3. Ledger & KPIs (lifetime stats, latest scan/received, recent prices w/ coin icons)
+-- Movable, resizable (bottom-right grip), with Minimap button, native Blizzard Options integration,
+-- 3-step v1.0.0 welcome walkthrough, top-bar DB Validity pill, and 4 bottom tabs:
+--   1. Sync Globe (3D Arcane Astrolabe with session-locked ally wisps)
+--   2. Live Activity (session cards, online allies, activity log)
+--   3. Price Stats (database validity KPIs, latest full scan, recent syncs, latest received prices)
+--   4. Market Lookup (out-in-the-world DB search + neutral 7d trend + daily fluctuation history)
 local _, AS = ...
 
 local UI = {
     frame = nil,
     importFrame = nil,
+    welcomeFrame = nil,
+    welcomePage = 1,
+    minimapBtn = nil,
     ahBadge = nil,
+    settingsRegistered = false,
+    settingsCategoryID = nil,
+    welcomeScheduled = false,
+    welcomeWaitCombat = false,
+    linkHooked = false,
     activeTab = "map",
     peerRows = {},
     feedRows = {},
     priceRows = {},
+    lookupRows = {},
+    histRows = {},
+    lookupResults = {},
+    lookupTotal = 0,
+    lookupOffset = 0,
+    lookupQuery = "",
+    lookupDirty = true,
+    selectedLookupKey = nil,
+    selectedHistory = nil,
+    histOffset = 0,
 }
 AS.UI = UI
 
@@ -22,6 +42,8 @@ local MAX_W, MAX_H = 1080, 840
 local MAX_PEER_ROWS = 32
 local MAX_FEED_ROWS = 40
 local MAX_PRICE_ROWS = 32
+local MAX_LOOKUP_ROWS = 24
+local MAX_HIST_ROWS = 14
 local MAX_EXPORT_ITEMS = 15000
 
 local BACKDROP_TEMPLATE = BackdropTemplateMixin and "BackdropTemplate" or nil
@@ -30,13 +52,27 @@ local TEX_ROCK = "Interface\\FrameGeneral\\UI-Background-Rock"
 local TEX_TOOLTIP_BORDER = "Interface\\Tooltips\\UI-Tooltip-Border"
 local TEX_DIALOG_BG = "Interface\\DialogFrame\\UI-DialogBox-Background"
 local TEX_DIALOG_BORDER = "Interface\\DialogFrame\\UI-DialogBox-Border"
-local TEX_COIN_ICON = "Interface\\Icons\\INV_Misc_Coin_02"
+local TEX_MINIMAP_ICON = AS.TEX_MINIMAP_ICON or "Interface\\AddOns\\AuctionatorEzSync\\Media\\MinimapIcon"
+local TEX_GLOBE_ICON = AS.TEX_GLOBE_ICON or "Interface\\AddOns\\AuctionatorEzSync\\Media\\GlobeCoin"
+local TEX_MASK = "Interface\\CharacterFrame\\TempPortraitAlphaMask"
+local TEX_GEAR = "Interface\\Buttons\\UI-OptionsButton"
+local TEX_QUESTION_ICON = "Interface\\Icons\\INV_Misc_QuestionMark"
 local TEX_GRAB_UP = "Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up"
 local TEX_GRAB_HI = "Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Highlight"
 local TEX_GRAB_DN = "Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Down"
 local GOLD_ICON = "|TInterface\\MoneyFrame\\UI-GoldIcon:12:12:2:0|t"
 local SILVER_ICON = "|TInterface\\MoneyFrame\\UI-SilverIcon:12:12:2:0|t"
 local COPPER_ICON = "|TInterface\\MoneyFrame\\UI-CopperIcon:12:12:2:0|t"
+
+local QUALITY_HEX = {
+    [0] = "9d9d9d",
+    [1] = "ffffff",
+    [2] = "1eff00",
+    [3] = "0070dd",
+    [4] = "a335ee",
+    [5] = "ff8000",
+    [6] = "e6cc80",
+}
 
 local function leatherBox(f, alpha, borderR, borderG, borderB)
     if f.SetBackdrop then
@@ -50,6 +86,15 @@ local function leatherBox(f, alpha, borderR, borderG, borderB)
         })
         f:SetBackdropColor(0.24, 0.19, 0.14, alpha or 0.92)
         f:SetBackdropBorderColor(borderR or 0.68, borderG or 0.54, borderB or 0.30, 0.95)
+    end
+end
+
+local function applyCircleMask(parent, tex)
+    if parent and tex and parent.CreateMaskTexture and tex.AddMaskTexture then
+        local mask = parent:CreateMaskTexture()
+        mask:SetTexture(TEX_MASK, "CLAMPTOBLACKADDITIVE", "CLAMPTOBLACKADDITIVE")
+        mask:SetAllPoints(tex)
+        tex:AddMaskTexture(mask)
     end
 end
 
@@ -108,30 +153,20 @@ local function fmtMoney(copper)
     return table.concat(parts, " ")
 end
 
-local suffixCache = nil
-local suffixCacheCount = 0
+-- Neutral percentage formatter (no green/red "deal/spike" judgment).
+local function fmtNeutralPct(pct)
+    if type(pct) ~= "number" then return "–" end
+    local rounded = math.floor(math.abs(pct) + 0.5)
+    if rounded == 0 then return "0%" end
+    if pct > 0 then
+        return "+" .. tostring(rounded) .. "%"
+    end
+    return "-" .. tostring(rounded) .. "%"
+end
 
 local function resolveSuffixLabel(index)
-    if type(index) ~= "number" then return nil end
-    local Auc = AS.GetAuctionator()
-    local utils = Auc and Auc.Utilities
-    if utils and type(utils.SuffixesToLabel) == "table" then
-        if not suffixCache or suffixCacheCount == 0 then
-            suffixCache = {}
-            suffixCacheCount = 0
-            for suf, idx in pairs(utils.SuffixesToLabel) do
-                if type(suf) == "string" and suf ~= "" and type(idx) == "number" then
-                    suffixCache[idx] = suf
-                    suffixCacheCount = suffixCacheCount + 1
-                end
-            end
-        end
-        if suffixCache and suffixCache[index] then
-            return suffixCache[index]
-        end
-    end
-    if utils and type(utils.SuffixLabels) == "table" and type(utils.SuffixLabels[index]) == "string" then
-        return utils.SuffixLabels[index]
+    if AS.Bridge and AS.Bridge.ResolveSuffixName then
+        return AS.Bridge:ResolveSuffixName(index)
     end
     return nil
 end
@@ -139,14 +174,26 @@ end
 local function resolveItemLabel(entry)
     local id = entry.id
     local name = nil
-    if C_Item and C_Item.GetItemNameByID then
-        local ok, n = pcall(C_Item.GetItemNameByID, id)
-        if ok and type(n) == "string" and n ~= "" then name = n end
-    end
-    if not name and C_Item and C_Item.RequestLoadItemDataByID then
-        pcall(C_Item.RequestLoadItemDataByID, id)
+    local quality = nil
+    if AS.Bridge and AS.Bridge.ResolveItemInfo then
+        local info = AS.Bridge:ResolveItemInfo(id)
+        if info then
+            name = info.name
+            quality = info.quality
+        end
+    else
+        if C_Item and C_Item.GetItemNameByID then
+            local ok, n = pcall(C_Item.GetItemNameByID, id)
+            if ok and type(n) == "string" and n ~= "" then name = n end
+        end
+        if not name and C_Item and C_Item.RequestLoadItemDataByID then
+            pcall(C_Item.RequestLoadItemDataByID, id)
+        end
     end
     local label = name or ("Item #" .. tostring(id))
+    if quality and QUALITY_HEX[quality] and quality >= 2 then
+        label = "|cff" .. QUALITY_HEX[quality] .. label .. "|r"
+    end
     if entry.keyKind == 1 then
         local suf = resolveSuffixLabel(entry.keyExtra)
         if suf then
@@ -160,6 +207,561 @@ local function resolveItemLabel(entry)
     return label
 end
 
+-- Shared rich Database Validity tooltip used by AH pill, /aez top ribbon pill, and Minimap button.
+local function showValidityTooltip(owner, anchor, clickLines)
+    if not (GameTooltip and GameTooltip.SetOwner) then return end
+    GameTooltip:SetOwner(owner, anchor or "ANCHOR_BOTTOMLEFT")
+    GameTooltip:AddLine("Auctionator EzSync  v" .. AS.version, 1.0, 0.82, 0.0)
+    local baseTs, isOwn = AS:FullScanBaselineAt()
+    if baseTs then
+        local age = AS.FmtPreciseAge(baseTs) or AS.RelAge(baseTs, true)
+        local src = isOwn and "Your scan" or "Synced"
+        GameTooltip:AddDoubleLine("Full DB Scan:", AS.ClockText(baseTs, true) .. " (" .. age .. ") – " .. src, 0.82, 0.76, 0.62, 1, 1, 1)
+    else
+        GameTooltip:AddDoubleLine("Full DB Scan:", "None yet", 0.82, 0.76, 0.62, 1.0, 0.55, 0.35)
+    end
+    local lastSync = AS:LastSyncAt()
+    if lastSync then
+        GameTooltip:AddDoubleLine("Latest Sync:", AS.ClockText(lastSync, true) .. " (" .. AS.RelAge(lastSync, true) .. ")", 0.82, 0.76, 0.62, 0.52, 0.92, 0.70)
+    else
+        GameTooltip:AddDoubleLine("Latest Sync:", "Never", 0.82, 0.76, 0.62, 0.76, 0.70, 0.56)
+    end
+    if AS.Bridge and AS.Bridge.CountRecentPrices then
+        local recentTotal, recentSynced = AS.Bridge:CountRecentPrices(7200)
+        local suffix = recentSynced > 0 and (" (" .. AS.FmtCount(recentSynced) .. " synced)") or ""
+        GameTooltip:AddDoubleLine("Fresh Prices (2h):", AS.FmtCount(recentTotal) .. " unique" .. suffix, 0.82, 0.76, 0.62, 0.52, 0.92, 0.70)
+    end
+    if AS.Transport then
+        local statusText = AS.Transport:StatusLabel()
+        local peers = AS.Transport:GetOnlinePeers()
+        GameTooltip:AddDoubleLine("Status:", tostring(statusText), 0.82, 0.76, 0.62, 0.95, 0.88, 0.70)
+        GameTooltip:AddDoubleLine("Online Allies:", tostring(#peers), 0.82, 0.76, 0.62, 1, 1, 1)
+    end
+    if type(clickLines) == "table" and #clickLines > 0 then
+        GameTooltip:AddLine(" ")
+        for i = 1, #clickLines do
+            local cl = clickLines[i]
+            GameTooltip:AddLine(cl[1], cl[2] or 0.62, cl[3] or 0.80, cl[4] or 1.0)
+        end
+    end
+    GameTooltip:Show()
+end
+
+local function makePillButton(parent, name, onClick)
+    local btn = CreateFrame("Button", name, parent, BACKDROP_TEMPLATE)
+    btn:SetSize(160, 18)
+    if btn.SetBackdrop then
+        btn:SetBackdrop({
+            bgFile = "Interface\\Buttons\\WHITE8X8",
+            edgeFile = "Interface\\Buttons\\WHITE8X8",
+            edgeSize = 1,
+            insets = { left = 1, right = 1, top = 1, bottom = 1 },
+        })
+        btn:SetBackdropColor(0.08, 0.06, 0.04, 0.92)
+        btn:SetBackdropBorderColor(0.68, 0.54, 0.26, 0.95)
+    end
+    local dot = btn:CreateTexture(nil, "OVERLAY")
+    dot:SetSize(7, 7)
+    dot:SetPoint("LEFT", 7, 0)
+    dot:SetColorTexture(0.60, 0.58, 0.54, 1)
+
+    local txt = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    txt:SetPoint("LEFT", dot, "RIGHT", 5, 0)
+    txt:SetTextColor(0.95, 0.90, 0.78, 1)
+    txt:SetText("EzSync DB: No scan")
+
+    btn._dot = dot
+    btn._text = txt
+    if onClick then btn:SetScript("OnClick", onClick) end
+    return btn
+end
+
+local function updatePillVisual(btn)
+    if not btn then return end
+    local _, r, g, bc, label
+    if AS.DatabaseValidityInfo then
+        _, r, g, bc, label = AS:DatabaseValidityInfo()
+    else
+        r, g, bc, label = 1.0, 0.48, 0.34, "EzSync DB: No scan"
+    end
+    btn._dot:SetColorTexture(r, g, bc, 1)
+    btn._text:SetText(label)
+    if btn._text.GetStringWidth then
+        local w = btn._text:GetStringWidth() or 120
+        btn:SetWidth(math.max(125, math.min(220, w + 26)))
+    end
+end
+
+---------------------------------------------------------------------------
+-- Native Blizzard Addon Options Category (Settings API)
+---------------------------------------------------------------------------
+function UI:RegisterSettingsPanel()
+    if self.settingsRegistered or not (AS.db and AS.db.settings) then return end
+    if not (Settings and Settings.RegisterVerticalLayoutCategory and Settings.RegisterAddOnSetting
+        and Settings.CreateCheckbox and Settings.RegisterAddOnCategory) then
+        return
+    end
+    self.settingsRegistered = true
+
+    local category = Settings.RegisterVerticalLayoutCategory("Auctionator EzSync")
+    local s = AS.db.settings
+
+    local function addCheckbox(varKey, label, tooltip, defaultVal, onChange)
+        local setting = Settings.RegisterAddOnSetting(
+            category,
+            "AuctionatorEzSync_" .. varKey,
+            varKey,
+            s,
+            "boolean",
+            label,
+            defaultVal
+        )
+        if setting and setting.SetValueChangedCallback and onChange then
+            setting:SetValueChangedCallback(function(_, val)
+                onChange(val)
+            end)
+        end
+        Settings.CreateCheckbox(category, setting, tooltip)
+        return setting
+    end
+
+    self.minimapSetting = addCheckbox(
+        "showMinimap",
+        "Show Minimap Button",
+        "Display the draggable Auctionator EzSync icon on the edge of your Minimap for quick status checks, Market Lookup, and Options.",
+        true,
+        function()
+            UI:UpdateMinimapButton()
+        end
+    )
+
+    addCheckbox(
+        "showAHBadge",
+        "Show Auction House Status Pill",
+        "Show the compact EzSync DB freshness pill in the top bar of the Auction House window.",
+        true,
+        function(val)
+            if val == false then
+                if UI.ahBadge then UI.ahBadge:Hide() end
+            else
+                local ahFrame = rawget(_G, "AuctionHouseFrame")
+                if ahFrame and (not ahFrame.IsShown or ahFrame:IsShown()) then
+                    UI:AttachAHBadge()
+                end
+            end
+        end
+    )
+
+    addCheckbox(
+        "preciseTooltipAge",
+        "Show Exact Price Age on Item Tooltips",
+        "Upgrade Auctionator's coarse '< a day' tooltip line to show the exact minutes or hours since that item's price was scanned or synced.",
+        true
+    )
+
+    if Settings.CreateDropdown and Settings.CreateControlTextContainer then
+        local modeSetting = Settings.RegisterAddOnSetting(
+            category,
+            "AuctionatorEzSync_mode",
+            "mode",
+            s,
+            "string",
+            "Sync Network Mode",
+            "auto"
+        )
+        if modeSetting and modeSetting.SetValueChangedCallback then
+            modeSetting:SetValueChangedCallback(function()
+                AS:Fire("SETTINGS_CHANGED")
+            end)
+        end
+        local function getModeOptions()
+            local container = Settings.CreateControlTextContainer()
+            container:Add("auto", "Auto (Battle.net -> Realm Channel -> Guild)")
+            container:Add("bnet", "Battle.net Friends Only")
+            container:Add("guild", "Guild Only")
+            container:Add("off", "Off (Disable Price Sharing)")
+            return container:GetData()
+        end
+        Settings.CreateDropdown(
+            category,
+            modeSetting,
+            getModeOptions,
+            "Choose how Auctionator EzSync connects with online allies on your realm."
+        )
+    end
+
+    addCheckbox(
+        "chatSyncAlerts",
+        "Chat Alert on Full-Scan Sync",
+        "Print a short one-line chat message when an ally sync refreshes your full database baseline while you are out in the world.",
+        false
+    )
+
+    addCheckbox(
+        "debug",
+        "Debug Chat Logging",
+        "Print verbose sync diagnostics to chat for troubleshooting.",
+        false
+    )
+
+    Settings.RegisterAddOnCategory(category)
+    if category and category.GetID then
+        self.settingsCategoryID = category:GetID()
+    end
+end
+
+function UI:OpenOptions()
+    if not self.settingsRegistered then
+        self:RegisterSettingsPanel()
+    end
+    if InCombatLockdown and InCombatLockdown() then
+        AS:Print("Blizzard Options cannot be opened during combat.")
+        return false
+    end
+    if self.settingsCategoryID then
+        if Settings and Settings.OpenToCategory then
+            Settings.OpenToCategory(self.settingsCategoryID)
+            return true
+        elseif C_SettingsUtil and C_SettingsUtil.OpenSettingsPanel then
+            C_SettingsUtil.OpenSettingsPanel(self.settingsCategoryID)
+            return true
+        end
+    end
+    AS:Print("Options are available under Escape -> Options -> AddOns -> Auctionator EzSync.")
+    return false
+end
+
+---------------------------------------------------------------------------
+-- Draggable Minimap Button
+---------------------------------------------------------------------------
+function UI:UpdateMinimapButton()
+    local btn = self.minimapBtn
+    if not btn or not AS.db or not AS.db.settings then return end
+    local mm = rawget(_G, "Minimap")
+    if mm then
+        local angle = math.rad(tonumber(AS.db.settings.minimapAngle) or 208)
+        local radius = (((mm.GetWidth and mm:GetWidth()) or 140) * 0.5) + 5
+        btn:ClearAllPoints()
+        btn:SetPoint("CENTER", mm, "CENTER", radius * math.cos(angle), radius * math.sin(angle))
+    end
+    if btn._dot and AS.DatabaseValidityInfo then
+        local _, r, g, b = AS:DatabaseValidityInfo()
+        btn._dot:SetColorTexture(r, g, b, 1)
+    end
+    btn:SetShown(AS.db.settings.showMinimap ~= false)
+end
+
+function UI:SetMinimapShown(shown)
+    if not (AS.db and AS.db.settings) then return end
+    local flag = shown and true or false
+    if self.minimapSetting and self.minimapSetting.SetValue then
+        pcall(self.minimapSetting.SetValue, self.minimapSetting, flag)
+    end
+    AS.db.settings.showMinimap = flag
+    if not self.minimapBtn then
+        self:CreateMinimapButton()
+    else
+        self:UpdateMinimapButton()
+    end
+end
+
+function UI:CreateMinimapButton()
+    if self.minimapBtn then
+        self:UpdateMinimapButton()
+        return self.minimapBtn
+    end
+    local mm = rawget(_G, "Minimap")
+    if not mm then return nil end
+
+    local btn = CreateFrame("Button", "AuctionatorEzSyncMinimapButton", mm)
+    btn:SetSize(32, 32)
+    btn:SetFrameStrata("MEDIUM")
+    if btn.SetFrameLevel then btn:SetFrameLevel(8) end
+    if btn.RegisterForClicks then btn:RegisterForClicks("LeftButtonUp", "RightButtonUp") end
+    if btn.RegisterForDrag then btn:RegisterForDrag("LeftButton") end
+
+    local bg = btn:CreateTexture(nil, "BACKGROUND")
+    bg:SetTexture(TEX_MASK)
+    bg:SetSize(22, 22)
+    bg:SetPoint("CENTER", 0, 0)
+    bg:SetVertexColor(0.07, 0.09, 0.13, 0.96)
+
+    local icon = btn:CreateTexture(nil, "ARTWORK")
+    icon:SetTexture(TEX_MINIMAP_ICON)
+    icon:SetSize(20, 20)
+    icon:SetPoint("CENTER", 0, 0)
+    if icon.SetTexCoord then icon:SetTexCoord(0.05, 0.95, 0.05, 0.95) end
+    applyCircleMask(btn, icon)
+
+    local border = btn:CreateTexture(nil, "OVERLAY", nil, 0)
+    border:SetTexture("Interface\\Minimap\\MiniMap-TrackingBorder")
+    border:SetSize(54, 54)
+    border:SetPoint("TOPLEFT", 0, 0)
+
+    local dotBg = btn:CreateTexture(nil, "OVERLAY", nil, 1)
+    dotBg:SetSize(9, 9)
+    dotBg:SetPoint("BOTTOMRIGHT", -3, 3)
+    dotBg:SetColorTexture(0.06, 0.05, 0.04, 0.95)
+
+    local dot = btn:CreateTexture(nil, "OVERLAY", nil, 2)
+    dot:SetSize(7, 7)
+    dot:SetPoint("CENTER", dotBg, "CENTER", 0, 0)
+    dot:SetColorTexture(0.34, 0.92, 0.54, 1)
+    btn._dot = dot
+
+    if btn.SetHighlightTexture then
+        btn:SetHighlightTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight")
+    end
+
+    btn._dragging = false
+    btn:SetScript("OnDragStart", function(selfBtn)
+        selfBtn._dragging = true
+    end)
+    btn:SetScript("OnDragStop", function(selfBtn)
+        selfBtn._dragging = false
+    end)
+    btn:SetScript("OnUpdate", function(selfBtn)
+        if not selfBtn._dragging or not GetCursorPosition or not UIParent then return end
+        local cx, cy = GetCursorPosition()
+        local scale = (UIParent.GetScale and UIParent:GetScale()) or 1
+        local left = (mm.GetLeft and mm:GetLeft()) or 0
+        local bottom = (mm.GetBottom and mm:GetBottom()) or 0
+        local mw = (mm.GetWidth and mm:GetWidth()) or 140
+        local mh = (mm.GetHeight and mm:GetHeight()) or 140
+        local mx = (cx / scale) - left - (mw * 0.5)
+        local my = (cy / scale) - bottom - (mh * 0.5)
+        if AS.db and AS.db.settings then
+            AS.db.settings.minimapAngle = math.deg(math.atan2(my, mx))
+            UI:UpdateMinimapButton()
+        end
+    end)
+
+    btn:SetScript("OnClick", function(_, button)
+        if button == "RightButton" then
+            UI:OpenOptions()
+        elseif IsShiftKeyDown and IsShiftKeyDown() then
+            if AS.Transport and AS.Transport.RequestSync then
+                local ok, why = AS.Transport:RequestSync()
+                if not ok then AS:Print("Sync skipped: " .. tostring(why)) end
+            end
+        else
+            UI:Toggle()
+        end
+    end)
+
+    btn:SetScript("OnEnter", function(selfBtn)
+        showValidityTooltip(selfBtn, "ANCHOR_LEFT", {
+            { "Left-Click: Open Auctionator EzSync", 0.62, 0.80, 1.0 },
+            { "Shift-Click: Pull missing prices now", 0.78, 0.88, 1.0 },
+            { "Right-Click: Open Options   ·   Drag: Move", 0.74, 0.72, 0.66 },
+        })
+    end)
+    btn:SetScript("OnLeave", function()
+        if GameTooltip and GameTooltip.Hide then GameTooltip:Hide() end
+    end)
+
+    self.minimapBtn = btn
+    self:UpdateMinimapButton()
+    return btn
+end
+
+---------------------------------------------------------------------------
+-- 1-Time v1.0.0 Welcome & 3-Page In-Game Walkthrough Modal
+---------------------------------------------------------------------------
+local WELCOME_PAGES = {
+    {
+        step = "Step 1 of 3  ·  Welcome",
+        heading = "Thank You for Downloading Auctionator EzSync!",
+        body = "Auctionator EzSync keeps your item tooltips current automatically by sharing live Auctionator prices directly between online players on your realm – no external desktop app or setup required.",
+        calloutTitle = "Help Keep Realm Prices Fresh",
+        calloutBody = "Whenever you visit a city Auction House, consider running an Auctionator Full Scan every once in a while. A single player's Full Scan refreshes thousands of prices for every ally online!",
+    },
+    {
+        step = "Step 2 of 3  ·  What You Can See In-Game",
+        heading = "Quick Tour of Your EzSync Window (/aez)",
+        body = "•  DB Validity Pill (Top Bar, Minimap & Auction House): Shows at a glance whether your database is Fresh (< 2h), Aging (2h–6h), or Stale.\n\n"
+            .. "•  Sync Globe & Live Activity: Watch allies sync as session-colored wisps and click any wisp to request newer prices.\n\n"
+            .. "•  Price Stats & Market Lookup: Search any item in your synced database while out questing or farming, and click it to inspect its multi-day price fluctuations.",
+        calloutTitle = "Tip: Shift-Click Any Item",
+        calloutBody = "Open the Market Lookup tab and Shift-click an item from your bags, chat, or crafting window to jump straight to its historical price range.",
+    },
+    {
+        step = "Step 3 of 3  ·  Minimap Button",
+        heading = "Quick Access on Your Minimap",
+        body = "We added a draggable Dual-Orbit Minimap button so you can check database freshness or open Market Lookup without typing slash commands:\n\n"
+            .. "•  Left-Click: Open or close EzSync (/aez)\n"
+            .. "•  Shift-Click: Pull missing prices now\n"
+            .. "•  Right-Click: Open Options   ·   Drag: Move around Minimap",
+        calloutTitle = "Easy to Toggle Anytime",
+        calloutBody = "Prefer a clean Minimap? Choose below – you can always turn it back on or off via the Cogwheel button in /aez or Escape -> Options -> AddOns.",
+    },
+}
+
+local function refreshWelcomePage(f)
+    if not f then return end
+    local pageIdx = math.max(1, math.min(#WELCOME_PAGES, UI.welcomePage or 1))
+    UI.welcomePage = pageIdx
+    local spec = WELCOME_PAGES[pageIdx]
+    f._stepLbl:SetText(spec.step)
+    f._heading:SetText(spec.heading)
+    f._body:SetText(spec.body)
+    f._calloutTitle:SetText(spec.calloutTitle)
+    f._calloutBody:SetText(spec.calloutBody)
+
+    local isFirst = (pageIdx == 1)
+    local isLast = (pageIdx == #WELCOME_PAGES)
+    f._backBtn:SetShown(not isFirst)
+    f._nextBtn:SetShown(not isLast)
+    f._hideMiniBtn:SetShown(isLast)
+    f._keepMiniBtn:SetShown(isLast)
+end
+
+function UI:EnsureWelcomeModal()
+    if self.welcomeFrame then return self.welcomeFrame end
+    local f = CreateFrame("Frame", "AuctionatorEzSyncWelcomeFrame", UIParent, BACKDROP_TEMPLATE)
+    f:SetSize(500, 326)
+    f:SetPoint("CENTER")
+    f:SetFrameStrata("DIALOG")
+    f:SetMovable(true)
+    f:EnableMouse(true)
+    if f.SetClampedToScreen then f:SetClampedToScreen(true) end
+    f:RegisterForDrag("LeftButton")
+    f:SetScript("OnDragStart", f.StartMoving)
+    f:SetScript("OnDragStop", f.StopMovingOrSizing)
+    if f.SetBackdrop then
+        f:SetBackdrop({
+            bgFile = TEX_DIALOG_BG,
+            edgeFile = TEX_DIALOG_BORDER,
+            tile = true,
+            tileSize = 32,
+            edgeSize = 24,
+            insets = { left = 6, right = 6, top = 6, bottom = 6 },
+        })
+    end
+    f:Hide()
+
+    if UISpecialFrames then
+        UISpecialFrames[#UISpecialFrames + 1] = "AuctionatorEzSyncWelcomeFrame"
+    end
+
+    local badgeHolder = CreateFrame("Frame", nil, f)
+    badgeHolder:SetSize(40, 40)
+    badgeHolder:SetPoint("TOPLEFT", 18, -16)
+    local rim = badgeHolder:CreateTexture(nil, "BORDER")
+    rim:SetTexture(TEX_MASK)
+    rim:SetSize(42, 42)
+    rim:SetPoint("CENTER", 0, 0)
+    rim:SetVertexColor(0.92, 0.74, 0.30, 1)
+    local logo = badgeHolder:CreateTexture(nil, "ARTWORK")
+    logo:SetTexture(TEX_MINIMAP_ICON)
+    logo:SetSize(36, 36)
+    logo:SetPoint("CENTER", 0, 0)
+    if logo.SetTexCoord then logo:SetTexCoord(0.05, 0.95, 0.05, 0.95) end
+    applyCircleMask(badgeHolder, logo)
+
+    local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    title:SetPoint("TOPLEFT", 66, -18)
+    title:SetText("Auctionator EzSync")
+
+    local stepLbl = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    stepLbl:SetPoint("TOPLEFT", 66, -38)
+    stepLbl:SetTextColor(0.56, 0.92, 0.70, 1)
+    f._stepLbl = stepLbl
+
+    local close = makeBtn(f, "X", 24, 22, function()
+        if AS.db then AS.db.seenWelcome100 = true end
+        f:Hide()
+    end)
+    close:SetPoint("TOPRIGHT", -14, -14)
+
+    local contentBox = CreateFrame("Frame", nil, f, BACKDROP_TEMPLATE)
+    contentBox:SetPoint("TOPLEFT", 16, -64)
+    contentBox:SetPoint("BOTTOMRIGHT", -16, 48)
+    leatherBox(contentBox, 0.94, 0.62, 0.49, 0.26)
+
+    local heading = contentBox:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    heading:SetPoint("TOPLEFT", 14, -12)
+    heading:SetPoint("TOPRIGHT", -14, -12)
+    if heading.SetJustifyH then heading:SetJustifyH("LEFT") end
+    heading:SetTextColor(1.0, 0.88, 0.46, 1)
+    f._heading = heading
+
+    local body = contentBox:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    body:SetPoint("TOPLEFT", 14, -34)
+    body:SetPoint("TOPRIGHT", -14, -34)
+    if body.SetJustifyH then body:SetJustifyH("LEFT") end
+    if body.SetWordWrap then body:SetWordWrap(true) end
+    body:SetTextColor(0.95, 0.90, 0.78, 1)
+    f._body = body
+
+    local callout = CreateFrame("Frame", nil, contentBox, BACKDROP_TEMPLATE)
+    callout:SetHeight(64)
+    callout:SetPoint("BOTTOMLEFT", 10, 10)
+    callout:SetPoint("BOTTOMRIGHT", -10, 10)
+    leatherBox(callout, 0.96, 0.44, 0.76, 0.54)
+
+    local cTitle = callout:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    cTitle:SetPoint("TOPLEFT", 10, -8)
+    cTitle:SetTextColor(0.46, 0.94, 0.64, 1)
+    f._calloutTitle = cTitle
+
+    local cBody = callout:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    cBody:SetPoint("TOPLEFT", 10, -24)
+    cBody:SetPoint("TOPRIGHT", -10, -24)
+    if cBody.SetJustifyH then cBody:SetJustifyH("LEFT") end
+    if cBody.SetWordWrap then cBody:SetWordWrap(true) end
+    cBody:SetTextColor(0.90, 0.86, 0.74, 1)
+    f._calloutBody = cBody
+
+    local backBtn = makeBtn(f, "< Back", 82, 24, function()
+        UI.welcomePage = math.max(1, (UI.welcomePage or 1) - 1)
+        refreshWelcomePage(f)
+    end)
+    backBtn:SetPoint("BOTTOMLEFT", 16, 14)
+    f._backBtn = backBtn
+
+    local nextBtn = makeBtn(f, "Next >", 96, 24, function()
+        UI.welcomePage = math.min(#WELCOME_PAGES, (UI.welcomePage or 1) + 1)
+        refreshWelcomePage(f)
+    end)
+    nextBtn:SetPoint("BOTTOMRIGHT", -16, 14)
+    f._nextBtn = nextBtn
+
+    local keepMiniBtn = makeBtn(f, "Keep Minimap Icon", 142, 24, function()
+        if AS.db then AS.db.seenWelcome100 = true end
+        UI:SetMinimapShown(true)
+        f:Hide()
+    end)
+    keepMiniBtn:SetPoint("BOTTOMRIGHT", -16, 14)
+    f._keepMiniBtn = keepMiniBtn
+
+    local hideMiniBtn = makeBtn(f, "Hide Minimap Icon", 136, 24, function()
+        if AS.db then AS.db.seenWelcome100 = true end
+        UI:SetMinimapShown(false)
+        AS:Print("Minimap icon hidden – re-enable anytime via Options -> AddOns -> Auctionator EzSync.")
+        f:Hide()
+    end)
+    hideMiniBtn:SetPoint("RIGHT", keepMiniBtn, "LEFT", -8, 0)
+    f._hideMiniBtn = hideMiniBtn
+
+    self.welcomeFrame = f
+    refreshWelcomePage(f)
+    return f
+end
+
+function UI:ShowWelcome(force)
+    if not force and AS.db and AS.db.seenWelcome100 then return end
+    if not force and InCombatLockdown and InCombatLockdown() then
+        self.welcomeWaitCombat = true
+        return
+    end
+    self.welcomePage = 1
+    local f = self:EnsureWelcomeModal()
+    if not f then return end
+    refreshWelcomePage(f)
+    f:Show()
+end
+
 ---------------------------------------------------------------------------
 -- Scale & layout persistence
 ---------------------------------------------------------------------------
@@ -168,11 +770,8 @@ function UI:SetWindowScale(scale)
     if AS.db and AS.db.settings then
         AS.db.settings.uiScale = scale
     end
-    if self.frame then
-        if self.frame.SetScale then self.frame:SetScale(scale) end
-        if self.frame._scaleLbl then
-            self.frame._scaleLbl:SetText(math.floor(scale * 100 + 0.5) .. "%")
-        end
+    if self.frame and self.frame.SetScale then
+        self.frame:SetScale(scale)
     end
 end
 
@@ -193,13 +792,16 @@ function UI:ResetLayout()
 end
 
 function UI:SelectTab(tabKey)
-    if tabKey ~= "map" and tabKey ~= "live" and tabKey ~= "kpi" then tabKey = "map" end
+    if tabKey ~= "map" and tabKey ~= "live" and tabKey ~= "kpi" and tabKey ~= "lookup" then
+        tabKey = "map"
+    end
     self.activeTab = tabKey
     local f = self.frame
     if not f then return end
     f._pageMap:SetShown(tabKey == "map")
     f._pageLive:SetShown(tabKey == "live")
     f._pageKpi:SetShown(tabKey == "kpi")
+    if f._pageLookup then f._pageLookup:SetShown(tabKey == "lookup") end
     if f._tabBtns then
         for k, btn in pairs(f._tabBtns) do
             local active = (k == tabKey)
@@ -215,8 +817,220 @@ function UI:SelectTab(tabKey)
     end
     if tabKey == "map" and AS.MapUI and AS.MapUI.Layout then
         AS.MapUI:Layout()
+    elseif tabKey == "lookup" and self.lookupDirty then
+        self:RunLookupSearch()
     end
     self:Refresh()
+end
+
+---------------------------------------------------------------------------
+-- Market Lookup search, Shift-click link insertion & fluctuation inspector
+---------------------------------------------------------------------------
+function UI:EnsureItemLinkHook()
+    if self.linkHooked or not hooksecurefunc then return end
+    if not rawget(_G, "ChatEdit_InsertLink") then return end
+    self.linkHooked = true
+    pcall(hooksecurefunc, "ChatEdit_InsertLink", function(link)
+        if type(link) ~= "string" or AS.IsSecret(link) then return end
+        local f = UI.frame
+        local eb = f and f._lookupEdit
+        if not (f and eb and f:IsShown() and UI.activeTab == "lookup") then return end
+        if eb.HasFocus and not eb:HasFocus() then return end
+        local itemName = link:match("|h%[(.-)%]|h") or link
+        eb:SetText(itemName)
+        UI:RunLookupSearch(itemName)
+    end)
+end
+
+function UI:SelectLookupItem(dbKey)
+    if not (dbKey and AS.Bridge and AS.Bridge.GetItemHistorySummary) then return end
+    self.selectedLookupKey = dbKey
+    self.selectedHistory = AS.Bridge:GetItemHistorySummary(dbKey)
+    self.histOffset = 0
+    self:RefreshLookupView()
+end
+
+function UI:SetLookupQuery(queryText)
+    local f = self:Create()
+    if f and f._lookupEdit then
+        f._lookupEdit:SetText(tostring(queryText or ""))
+    end
+    self:RunLookupSearch(queryText)
+end
+
+function UI:RunLookupSearch(overrideQuery)
+    if not (AS.Bridge and AS.Bridge.SearchDatabaseAsync) then return end
+    local f = self.frame
+    local q = overrideQuery
+    if q == nil and f and f._lookupEdit and f._lookupEdit.GetText then
+        q = f._lookupEdit:GetText()
+    end
+    q = tostring(q or "")
+    self.lookupQuery = q
+    self.lookupDirty = false
+    if f and f._lookupCountLbl then
+        f._lookupCountLbl:SetText("Searching...")
+    end
+    AS.Bridge:SearchDatabaseAsync(q, 80, function(results, total)
+        UI.lookupResults = results or {}
+        UI.lookupTotal = total or 0
+        UI.lookupOffset = 0
+        if #UI.lookupResults > 0 then
+            local keepSel = false
+            if UI.selectedLookupKey then
+                for i = 1, #UI.lookupResults do
+                    if UI.lookupResults[i].dbKey == UI.selectedLookupKey then
+                        keepSel = true
+                        break
+                    end
+                end
+            end
+            if not keepSel then
+                UI.selectedLookupKey = UI.lookupResults[1].dbKey
+            end
+            if UI.selectedLookupKey and AS.Bridge and AS.Bridge.GetItemHistorySummary then
+                UI.selectedHistory = AS.Bridge:GetItemHistorySummary(UI.selectedLookupKey)
+                UI.histOffset = 0
+            end
+        else
+            UI.selectedHistory = nil
+        end
+        UI:RefreshLookupView()
+    end)
+end
+
+function UI:RefreshLookupView()
+    local f = self.frame
+    if not f or not f._pageLookup then return end
+
+    local results = self.lookupResults or {}
+    local visRows = self.visibleLookupRows or 8
+    local maxOff = math.max(0, #results - visRows)
+    if self.lookupOffset > maxOff then self.lookupOffset = maxOff end
+    if self.lookupOffset < 0 then self.lookupOffset = 0 end
+
+    local trimmed = (self.lookupQuery or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if f._lookupCountLbl then
+        if #results == 0 then
+            if trimmed == "" then
+                f._lookupCountLbl:SetText("No prices in database yet")
+            else
+                f._lookupCountLbl:SetText("0 matches")
+            end
+        elseif trimmed == "" then
+            f._lookupCountLbl:SetText(string.format("Freshest %d items", #results))
+        elseif (self.lookupTotal or 0) > #results then
+            f._lookupCountLbl:SetText(string.format("Top %d of %s", #results, AS.FmtCount(self.lookupTotal)))
+        else
+            f._lookupCountLbl:SetText(string.format("%d %s", #results, #results == 1 and "match" or "matches"))
+        end
+    end
+
+    for i = 1, MAX_LOOKUP_ROWS do
+        local row = self.lookupRows[i]
+        local entry = (i <= visRows) and results[self.lookupOffset + i] or nil
+        if row then
+            if entry then
+                row._entry = entry
+                local isSel = (entry.dbKey == self.selectedLookupKey)
+                if row._selBg then row._selBg:SetShown(isSel) end
+                if row._icon then
+                    row._icon:SetTexture(entry.icon or TEX_QUESTION_ICON)
+                end
+                local nameTxt = entry.name or ("Item #" .. tostring(entry.id))
+                if entry.quality and QUALITY_HEX[entry.quality] then
+                    nameTxt = "|cff" .. QUALITY_HEX[entry.quality] .. nameTxt .. "|r"
+                end
+                if entry.variantTag then
+                    nameTxt = nameTxt .. " |cff88aaff" .. entry.variantTag .. "|r"
+                end
+                row._item:SetText(nameTxt)
+                row._price:SetText(fmtMoney(entry.price))
+                row._avg7:SetText(entry.mean7 and fmtMoney(entry.mean7) or "|cff887c65–|r")
+                -- Neutral cream/silver trend percentage (never colored green/red as deal/spike).
+                row._vs7:SetText(fmtNeutralPct(entry.pctVs7d))
+                local ageStr = (entry.scanTs and AS.FmtPreciseAge(entry.scanTs))
+                    or (entry.ageDays and (entry.ageDays == 0 and "< 1d" or (tostring(entry.ageDays) .. "d ago")))
+                    or "–"
+                row._age:SetText(ageStr)
+                row:Show()
+            else
+                row._entry = nil
+                row:Hide()
+            end
+        end
+    end
+
+    -- Lower Pane: Historical Price Fluctuation Inspector
+    local histInfo = self.selectedHistory
+    if not histInfo then
+        if f._histTitle then
+            f._histTitle:SetText("PRICE FLUCTUATION HISTORY  |cff8c7e64(Select an item above to inspect daily highs & lows)|r")
+        end
+        if f._histMeta then f._histMeta:SetText("") end
+        for i = 1, MAX_HIST_ROWS do
+            if self.histRows[i] then self.histRows[i]:Hide() end
+        end
+        return
+    end
+
+    local titleName = histInfo.name or ("Item #" .. tostring(histInfo.id))
+    if histInfo.quality and QUALITY_HEX[histInfo.quality] then
+        titleName = "|cff" .. QUALITY_HEX[histInfo.quality] .. titleName .. "|r"
+    end
+    if histInfo.variantTag then
+        titleName = titleName .. " |cff88aaff" .. histInfo.variantTag .. "|r"
+    end
+    if f._histTitle then
+        f._histTitle:SetText("HISTORY:  " .. titleName)
+    end
+    if f._histMeta then
+        local avg7Txt = histInfo.mean7 and fmtMoney(histInfo.mean7) or "–"
+        local avg14Txt = histInfo.mean14 and fmtMoney(histInfo.mean14) or "–"
+        f._histMeta:SetText(string.format("7d Avg: %s   ·   14d Avg: %s   ·   Span: %s – %s",
+            avg7Txt, avg14Txt, fmtMoney(histInfo.allMin), fmtMoney(histInfo.allMax)))
+    end
+
+    local hist = histInfo.history or {}
+    local visHist = self.visibleHistRows or 5
+    local maxHOff = math.max(0, #hist - visHist)
+    if self.histOffset > maxHOff then self.histOffset = maxHOff end
+    if self.histOffset < 0 then self.histOffset = 0 end
+
+    local minP = histInfo.allMin or 0
+    local maxP = histInfo.allMax or minP
+    local span = math.max(1, maxP - minP)
+
+    for i = 1, MAX_HIST_ROWS do
+        local hRow = self.histRows[i]
+        local d = (i <= visHist) and hist[self.histOffset + i] or nil
+        if hRow then
+            if d then
+                local lo = tonumber(d.minSeen) or tonumber(d.maxSeen) or 0
+                local hi = tonumber(d.maxSeen) or lo
+                if hi < lo then hi = lo end
+                hRow._date:SetText(tostring(d.date or ("Day " .. tostring(d.rawDay or i))))
+                hRow._low:SetText(fmtMoney(lo))
+                hRow._high:SetText(hi > lo and ("– " .. fmtMoney(hi)) or "|cff8c7e64(steady)|r")
+                hRow._qty:SetText(d.available and ("x" .. AS.FmtCount(d.available)) or "–")
+
+                -- Neutral warm-brass horizontal range bar scaled within [allMin .. allMax]
+                local trackW = (hRow._track.GetWidth and hRow._track:GetWidth()) or 140
+                if trackW <= 10 then trackW = 140 end
+                local startFrac = (maxP > minP) and math.max(0, math.min(1, (lo - minP) / span)) or 0.35
+                local endFrac = (maxP > minP) and math.max(startFrac, math.min(1, (hi - minP) / span)) or 0.65
+                local leftPx = math.floor(startFrac * (trackW - 6))
+                local barW = math.max(6, math.floor((endFrac - startFrac) * trackW))
+                if leftPx + barW > trackW then barW = math.max(4, trackW - leftPx) end
+                hRow._bar:ClearAllPoints()
+                hRow._bar:SetPoint("LEFT", hRow._track, "LEFT", leftPx, 0)
+                hRow._bar:SetWidth(barW)
+                hRow:Show()
+            else
+                hRow:Hide()
+            end
+        end
+    end
 end
 
 ---------------------------------------------------------------------------
@@ -358,6 +1172,9 @@ local function makeCard(parent, titleText)
 
     local sub = card:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     sub:SetPoint("BOTTOMLEFT", 9, 6)
+    sub:SetPoint("BOTTOMRIGHT", -9, 6)
+    if sub.SetJustifyH then sub:SetJustifyH("LEFT") end
+    if sub.SetWordWrap then sub:SetWordWrap(false) end
     sub:SetTextColor(0.80, 0.73, 0.58, 0.95)
     sub:SetText("")
 
@@ -368,7 +1185,7 @@ end
 
 local function makeBottomTab(parent, label, onClick)
     local tab = CreateFrame("Button", nil, parent, BACKDROP_TEMPLATE)
-    tab:SetSize(116, 26)
+    tab:SetSize(114, 26)
     leatherBox(tab, 0.92, 0.68, 0.54, 0.30)
     local fs = tab:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     fs:SetPoint("CENTER", 0, 0)
@@ -426,6 +1243,16 @@ function UI:Reflow()
         self.visiblePriceRows = math.max(4, math.min(MAX_PRICE_ROWS, math.floor((pricePaneH - 49) / 19)))
     end
 
+    if f._lookupPane and f._histPane then
+        local availH = math.max(200, h - 166)
+        local histH = math.max(122, math.min(220, math.floor(availH * 0.40)))
+        local lookH = math.max(110, availH - histH - 8)
+        f._lookupPane:SetHeight(lookH)
+        f._histPane:SetHeight(histH)
+        self.visibleLookupRows = math.max(4, math.min(MAX_LOOKUP_ROWS, math.floor((lookH - 34) / 20)))
+        self.visibleHistRows = math.max(3, math.min(MAX_HIST_ROWS, math.floor((histH - 44) / 17)))
+    end
+
     if AS.MapUI and AS.MapUI.Layout then
         AS.MapUI:Layout()
     end
@@ -472,13 +1299,14 @@ function UI:Create()
         end
     end)
 
-    -- Apply classic Azeroth portrait + title or standalone fallback chrome
+    -- Apply custom Dual-Orbit emblem portrait + title or standalone fallback chrome
     if frameTmpl == "PortraitFrameTemplate" then
         if f.SetTitle then f:SetTitle("Auctionator EzSync  v" .. AS.version) end
         if f.PortraitContainer and f.PortraitContainer.portrait and f.PortraitContainer.portrait.SetTexture then
-            f.PortraitContainer.portrait:SetTexture(TEX_COIN_ICON)
+            f.PortraitContainer.portrait:SetTexture(TEX_MINIMAP_ICON)
+            applyCircleMask(f.PortraitContainer, f.PortraitContainer.portrait)
         elseif f.SetPortraitTextureRaw then
-            pcall(f.SetPortraitTextureRaw, f, TEX_COIN_ICON)
+            pcall(f.SetPortraitTextureRaw, f, TEX_MINIMAP_ICON)
         end
     elseif f.SetBackdrop then
         leatherBox(f, 0.96, 0.72, 0.58, 0.30)
@@ -505,7 +1333,7 @@ function UI:Create()
     body:SetPoint("TOPLEFT", 4, -56)
     body:SetPoint("BOTTOMRIGHT", -4, 6)
 
-    -- Top toolbar: Simple Priority Mode (Auto | BNet | Guild | Off) + Actions + Scale
+    -- Top toolbar: Priority Mode (Auto | Battle.net | Guild | Off) + Actions + Help (?) + Cogwheel Options
     local modeAuto = makeBtn(body, "Auto", 46, 22, function()
         AS.db.settings.mode = "auto"
         AS:Fire("SETTINGS_CHANGED")
@@ -531,26 +1359,47 @@ function UI:Create()
     modeOff:SetPoint("LEFT", modeGuild, "RIGHT", 3, 0)
     f._modeBtns = { auto = modeAuto, bnet = modeBnet, guild = modeGuild, off = modeOff }
 
-    local scalePlus = makeBtn(body, "+", 20, 22, function()
-        local cur = (AS.db and AS.db.settings and AS.db.settings.uiScale) or 1.0
-        UI:SetWindowScale(cur + 0.10)
+    -- Cogwheel Options button (opens Blizzard's native AddOns -> Auctionator EzSync menu directly)
+    local optBtn = makeBtn(body, "", 24, 22, function()
+        UI:OpenOptions()
     end)
-    scalePlus:SetPoint("TOPRIGHT", -14, 0)
-
-    local scaleLbl = body:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    scaleLbl:SetPoint("RIGHT", scalePlus, "LEFT", -4, 0)
-    scaleLbl:SetText("100%")
-    scaleLbl:SetTextColor(0.95, 0.88, 0.66, 1)
-    f._scaleLbl = scaleLbl
-
-    local scaleMinus = makeBtn(body, "-", 20, 22, function()
-        local cur = (AS.db and AS.db.settings and AS.db.settings.uiScale) or 1.0
-        UI:SetWindowScale(cur - 0.10)
+    optBtn:SetPoint("TOPRIGHT", -14, 0)
+    local gearTex = optBtn:CreateTexture(nil, "OVERLAY")
+    gearTex:SetTexture(TEX_GEAR)
+    gearTex:SetSize(14, 14)
+    gearTex:SetPoint("CENTER", 0, 0)
+    optBtn:SetScript("OnEnter", function(selfBtn)
+        if GameTooltip and GameTooltip.SetOwner then
+            GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
+            GameTooltip:AddLine("Options", 1, 0.82, 0)
+            GameTooltip:AddLine("Open Auctionator EzSync in Blizzard's AddOns settings.", 0.9, 0.85, 0.7)
+            GameTooltip:Show()
+        end
     end)
-    scaleMinus:SetPoint("RIGHT", scaleLbl, "LEFT", -4, 0)
+    optBtn:SetScript("OnLeave", function()
+        if GameTooltip and GameTooltip.Hide then GameTooltip:Hide() end
+    end)
+    f._optBtn = optBtn
+
+    local helpBtn = makeBtn(body, "?", 22, 22, function()
+        UI:ShowWelcome(true)
+    end)
+    helpBtn:SetPoint("RIGHT", optBtn, "LEFT", -3, 0)
+    helpBtn:SetScript("OnEnter", function(selfBtn)
+        if GameTooltip and GameTooltip.SetOwner then
+            GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
+            GameTooltip:AddLine("In-Game Guide", 1, 0.82, 0)
+            GameTooltip:AddLine("Open the quick 3-step Auctionator EzSync walkthrough.", 0.9, 0.85, 0.7)
+            GameTooltip:Show()
+        end
+    end)
+    helpBtn:SetScript("OnLeave", function()
+        if GameTooltip and GameTooltip.Hide then GameTooltip:Hide() end
+    end)
+    f._helpBtn = helpBtn
 
     local expBtn = makeBtn(body, "Export", 54, 22, function() UI:ShowExport() end)
-    expBtn:SetPoint("RIGHT", scaleMinus, "LEFT", -8, 0)
+    expBtn:SetPoint("RIGHT", helpBtn, "LEFT", -6, 0)
 
     local pushBtn = makeBtn(body, "Share Now", 74, 22, function()
         if not AS.Transport then return end
@@ -576,7 +1425,7 @@ function UI:Create()
     end)
     syncBtn:SetPoint("RIGHT", pushBtn, "LEFT", -4, 0)
 
-    -- Status ribbon (Market key + Connection pill)
+    -- Status ribbon (Realm + recreated AH Database Validity Pill + Connection status)
     local ribbon = CreateFrame("Frame", nil, body, BACKDROP_TEMPLATE)
     ribbon:SetHeight(24)
     ribbon:SetPoint("TOPLEFT", 14, -27)
@@ -589,16 +1438,35 @@ function UI:Create()
 
     local marketLbl = ribbon:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     marketLbl:SetPoint("LEFT", 10, 0)
-    marketLbl:SetPoint("RIGHT", statusTxt, "LEFT", -8, 0)
     if marketLbl.SetJustifyH then marketLbl:SetJustifyH("LEFT") end
     if marketLbl.SetWordWrap then marketLbl:SetWordWrap(false) end
     marketLbl:SetTextColor(0.95, 0.86, 0.64, 1)
     f._marketLbl = marketLbl
 
+    local validityPill = makePillButton(ribbon, "AuctionatorEzSyncRibbonPill", function()
+        UI:SelectTab("kpi")
+    end)
+    validityPill:SetPoint("LEFT", marketLbl, "RIGHT", 10, 0)
+    validityPill:SetScript("OnEnter", function(selfPill)
+        if selfPill.SetBackdropBorderColor then
+            selfPill:SetBackdropBorderColor(1.0, 0.84, 0.36, 1.0)
+        end
+        showValidityTooltip(selfPill, "ANCHOR_BOTTOMLEFT", {
+            { "Click to view full Price Stats & Database Health.", 0.62, 0.80, 1.0 },
+        })
+    end)
+    validityPill:SetScript("OnLeave", function(selfPill)
+        if selfPill.SetBackdropBorderColor then
+            selfPill:SetBackdropBorderColor(0.68, 0.54, 0.26, 0.95)
+        end
+        if GameTooltip and GameTooltip.Hide then GameTooltip:Hide() end
+    end)
+    f._validityPill = validityPill
+
     -- Content page region
     local pageTop = -56
 
-    -- Page 1: Leyline Web (Arcane astrolabe mind-map)
+    -- Page 1: Sync Globe
     local pageMap = CreateFrame("Frame", nil, body)
     pageMap:SetPoint("TOPLEFT", 0, pageTop)
     pageMap:SetPoint("BOTTOMRIGHT", 0, 0)
@@ -607,7 +1475,7 @@ function UI:Create()
         AS.MapUI:Create(pageMap)
     end
 
-    -- Page 2: Live Feed
+    -- Page 2: Live Activity
     local pageLive = CreateFrame("Frame", nil, body)
     pageLive:SetPoint("TOPLEFT", 0, pageTop)
     pageLive:SetPoint("BOTTOMRIGHT", 0, 0)
@@ -695,19 +1563,33 @@ function UI:Create()
         self.feedRows[i] = line
     end
 
-    -- Page 3: Ledger & KPIs
+    -- Page 3: Price Stats (Database Validity KPIs + Latest Full Scan + Recent Syncs + Latest Received)
     local pageKpi = CreateFrame("Frame", nil, body)
     pageKpi:SetPoint("TOPLEFT", 0, pageTop)
     pageKpi:SetPoint("BOTTOMRIGHT", 0, 0)
     pageKpi:Hide()
     f._pageKpi = pageKpi
 
-    local kSent = makeCard(pageKpi, "PRICES SHARED")
+    local kHealth = makeCard(pageKpi, "DATABASE HEALTH")
+    local kFresh = makeCard(pageKpi, "FRESH PRICES (2H)")
     local kRecv = makeCard(pageKpi, "PRICES RECEIVED")
-    local kScans = makeCard(pageKpi, "FULL SCANS")
-    local kDensity = makeCard(pageKpi, "AVG PER MESSAGE")
-    f._kpiSent, f._kpiRecv, f._kpiScans, f._kpiDensity = kSent, kRecv, kScans, kDensity
-    f._kpiCards = { kSent, kRecv, kScans, kDensity }
+    local kSent = makeCard(pageKpi, "PRICES SHARED")
+    f._kpiHealth, f._kpiFresh, f._kpiRecv, f._kpiSent = kHealth, kFresh, kRecv, kSent
+    f._kpiCards = { kHealth, kFresh, kRecv, kSent }
+
+    local freshBarBg = kFresh:CreateTexture(nil, "ARTWORK")
+    freshBarBg:SetPoint("BOTTOMLEFT", 9, 3)
+    freshBarBg:SetPoint("BOTTOMRIGHT", -9, 3)
+    freshBarBg:SetHeight(3)
+    freshBarBg:SetColorTexture(0.10, 0.08, 0.06, 0.85)
+    local freshBarFill = kFresh:CreateTexture(nil, "OVERLAY")
+    freshBarFill:SetPoint("LEFT", freshBarBg, "LEFT", 0, 0)
+    freshBarFill:SetHeight(3)
+    freshBarFill:SetWidth(1)
+    freshBarFill:SetColorTexture(0.36, 0.92, 0.56, 0.95)
+    f._freshBarBg, f._freshBarFill = freshBarBg, freshBarFill
+    kFresh._sub:SetPoint("BOTTOMLEFT", 9, 8)
+    kFresh._sub:SetPoint("BOTTOMRIGHT", -9, 8)
 
     local scanCard = CreateFrame("Frame", nil, pageKpi, BACKDROP_TEMPLATE)
     scanCard:SetSize(248, 84)
@@ -768,7 +1650,7 @@ function UI:Create()
 
     local pHdr = pricePane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     pHdr:SetPoint("TOPLEFT", 10, -8)
-    pHdr:SetText("LATEST RECEIVED PRICES")
+    pHdr:SetText("LATEST RECEIVED PRICES  |cff8c7e64(Click any item for price history)|r")
 
     local colItem = pricePane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     colItem:SetPoint("TOPLEFT", 10, -24)
@@ -792,7 +1674,7 @@ function UI:Create()
     colAge:SetText("TIME")
 
     for i = 1, MAX_PRICE_ROWS do
-        local row = CreateFrame("Frame", nil, pricePane)
+        local row = CreateFrame("Button", nil, pricePane)
         row:SetPoint("TOPLEFT", 8, -39 - (i - 1) * 19)
         row:SetPoint("TOPRIGHT", -8, -39 - (i - 1) * 19)
         row:SetHeight(18)
@@ -831,20 +1713,302 @@ function UI:Create()
         row:SetScript("OnLeave", function()
             if GameTooltip and GameTooltip.Hide then GameTooltip:Hide() end
         end)
+        row:SetScript("OnClick", function(selfRow)
+            if selfRow._dbKey then
+                UI:SelectTab("lookup")
+                UI:SelectLookupItem(selfRow._dbKey)
+            end
+        end)
 
         row._item, row._price, row._qty, row._from, row._age = rItem, rPrice, rQty, rFrom, rAge
         row:Hide()
         self.priceRows[i] = row
     end
 
-    -- 3 classic bottom tabs anchored below the main frame
+    -- Page 4: Market Lookup (Out-in-the-world Database Search + Daily Price Fluctuation History)
+    local pageLookup = CreateFrame("Frame", nil, body)
+    pageLookup:SetPoint("TOPLEFT", 0, pageTop)
+    pageLookup:SetPoint("BOTTOMRIGHT", 0, 0)
+    pageLookup:Hide()
+    f._pageLookup = pageLookup
+
+    local searchBar = CreateFrame("Frame", nil, pageLookup, BACKDROP_TEMPLATE)
+    searchBar:SetHeight(28)
+    searchBar:SetPoint("TOPLEFT", 14, -2)
+    searchBar:SetPoint("TOPRIGHT", -14, -2)
+    leatherBox(searchBar, 0.94, 0.68, 0.54, 0.30)
+
+    local searchLbl = searchBar:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    searchLbl:SetPoint("LEFT", 10, 0)
+    searchLbl:SetTextColor(0.92, 0.78, 0.42, 1)
+    searchLbl:SetText("Search DB:")
+
+    local clearBtn = makeBtn(searchBar, "Clear", 48, 20, function()
+        if f._lookupEdit then
+            f._lookupEdit:SetText("")
+            if f._lookupEdit.ClearFocus then f._lookupEdit:ClearFocus() end
+        end
+        UI:RunLookupSearch("")
+    end)
+    clearBtn:SetPoint("RIGHT", -6, 0)
+
+    local countLbl = searchBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    countLbl:SetPoint("RIGHT", clearBtn, "LEFT", -8, 0)
+    countLbl:SetTextColor(0.80, 0.74, 0.58, 1)
+    countLbl:SetText("")
+    f._lookupCountLbl = countLbl
+
+    local lookupEdit = CreateFrame("EditBox", "AuctionatorEzSyncLookupEdit", searchBar)
+    lookupEdit:SetPoint("LEFT", searchLbl, "RIGHT", 8, 0)
+    lookupEdit:SetPoint("RIGHT", countLbl, "LEFT", -8, 0)
+    lookupEdit:SetHeight(20)
+    lookupEdit:SetAutoFocus(false)
+    if lookupEdit.SetFontObject then lookupEdit:SetFontObject("ChatFontNormal") end
+
+    local placeholder = searchBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    placeholder:SetPoint("LEFT", lookupEdit, "LEFT", 2, 0)
+    placeholder:SetTextColor(0.62, 0.56, 0.44, 0.90)
+    placeholder:SetText("Type item name or Shift-click an item...")
+
+    local searchSeq = 0
+    lookupEdit:SetScript("OnTextChanged", function(selfEb, userInput)
+        local txt = selfEb:GetText() or ""
+        placeholder:SetShown(txt == "")
+        if not userInput then return end
+        searchSeq = searchSeq + 1
+        local mySeq = searchSeq
+        if C_Timer and C_Timer.After then
+            C_Timer.After(0.18, function()
+                if mySeq == searchSeq then
+                    UI:RunLookupSearch(selfEb:GetText() or "")
+                end
+            end)
+        else
+            UI:RunLookupSearch(txt)
+        end
+    end)
+    lookupEdit:SetScript("OnEnterPressed", function(selfEb)
+        if selfEb.ClearFocus then selfEb:ClearFocus() end
+        searchSeq = searchSeq + 1
+        UI:RunLookupSearch(selfEb:GetText() or "")
+    end)
+    lookupEdit:SetScript("OnEscapePressed", function(selfEb)
+        if selfEb.ClearFocus then selfEb:ClearFocus() end
+    end)
+    f._lookupEdit = lookupEdit
+    self:EnsureItemLinkHook()
+
+    local lookupPane = CreateFrame("Frame", nil, pageLookup, BACKDROP_TEMPLATE)
+    lookupPane:SetPoint("TOPLEFT", 14, -36)
+    lookupPane:SetPoint("TOPRIGHT", -14, -36)
+    lookupPane:SetHeight(185)
+    if lookupPane.SetClipsChildren then lookupPane:SetClipsChildren(true) end
+    if lookupPane.EnableMouseWheel then lookupPane:EnableMouseWheel(true) end
+    lookupPane:SetScript("OnMouseWheel", function(_, delta)
+        UI.lookupOffset = (UI.lookupOffset or 0) - (delta or 0) * 3
+        UI:RefreshLookupView()
+    end)
+    leatherBox(lookupPane, 0.90, 0.62, 0.49, 0.26)
+    f._lookupPane = lookupPane
+
+    local lkColItem = lookupPane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    lkColItem:SetPoint("TOPLEFT", 10, -8)
+    lkColItem:SetTextColor(0.76, 0.66, 0.46, 1)
+    lkColItem:SetText("ITEM  |cff8c7e64(scroll wheel · click for history)|r")
+
+    local lkColPrice = lookupPane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    lkColPrice:SetPoint("TOPRIGHT", -218, -8)
+    lkColPrice:SetTextColor(0.76, 0.66, 0.46, 1)
+    lkColPrice:SetText("LATEST")
+
+    local lkColAvg = lookupPane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    lkColAvg:SetPoint("TOPRIGHT", -120, -8)
+    lkColAvg:SetTextColor(0.76, 0.66, 0.46, 1)
+    lkColAvg:SetText("7D AVG")
+
+    local lkColTrend = lookupPane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    lkColTrend:SetPoint("TOPRIGHT", -66, -8)
+    lkColTrend:SetTextColor(0.76, 0.66, 0.46, 1)
+    lkColTrend:SetText("VS 7D")
+
+    local lkColAge = lookupPane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    lkColAge:SetPoint("TOPRIGHT", -10, -8)
+    lkColAge:SetTextColor(0.76, 0.66, 0.46, 1)
+    lkColAge:SetText("AGE")
+
+    for i = 1, MAX_LOOKUP_ROWS do
+        local row = CreateFrame("Button", nil, lookupPane)
+        row:SetPoint("TOPLEFT", 8, -26 - (i - 1) * 20)
+        row:SetPoint("TOPRIGHT", -8, -26 - (i - 1) * 20)
+        row:SetHeight(19)
+        row:EnableMouse(true)
+
+        local selBg = row:CreateTexture(nil, "BACKGROUND")
+        selBg:SetAllPoints(row)
+        selBg:SetColorTexture(0.95, 0.78, 0.30, 0.16)
+        selBg:Hide()
+
+        local hl = row:CreateTexture(nil, "HIGHLIGHT")
+        hl:SetAllPoints(row)
+        hl:SetColorTexture(1.0, 0.90, 0.60, 0.08)
+
+        local icon = row:CreateTexture(nil, "ARTWORK")
+        icon:SetSize(16, 16)
+        icon:SetPoint("LEFT", 2, 0)
+        icon:SetTexture(TEX_QUESTION_ICON)
+
+        local rPrice = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        rPrice:SetPoint("RIGHT", -210, 0)
+
+        local rItem = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        rItem:SetPoint("LEFT", icon, "RIGHT", 6, 0)
+        rItem:SetPoint("RIGHT", rPrice, "LEFT", -8, 0)
+        if rItem.SetJustifyH then rItem:SetJustifyH("LEFT") end
+        if rItem.SetWordWrap then rItem:SetWordWrap(false) end
+        rItem:SetTextColor(1.0, 0.94, 0.80, 1)
+
+        local rAvg7 = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        rAvg7:SetPoint("RIGHT", -112, 0)
+
+        local rVs7 = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        rVs7:SetPoint("RIGHT", -58, 0)
+        rVs7:SetTextColor(0.90, 0.86, 0.76, 1)
+
+        local rAge = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        rAge:SetPoint("RIGHT", -2, 0)
+        rAge:SetTextColor(0.76, 0.70, 0.56, 1)
+
+        row:SetScript("OnEnter", function(selfRow)
+            local e = selfRow._entry
+            if e and GameTooltip and GameTooltip.SetOwner then
+                GameTooltip:SetOwner(selfRow, "ANCHOR_RIGHT")
+                if e.link and GameTooltip.SetHyperlink then
+                    pcall(GameTooltip.SetHyperlink, GameTooltip, e.link)
+                elseif e.id and GameTooltip.SetItemByID then
+                    pcall(GameTooltip.SetItemByID, GameTooltip, e.id)
+                end
+                GameTooltip:Show()
+            end
+        end)
+        row:SetScript("OnLeave", function()
+            if GameTooltip and GameTooltip.Hide then GameTooltip:Hide() end
+        end)
+        row:SetScript("OnClick", function(selfRow)
+            local e = selfRow._entry
+            if e and e.dbKey then
+                if IsShiftKeyDown and IsShiftKeyDown() and e.link and ChatEdit_InsertLink then
+                    pcall(ChatEdit_InsertLink, e.link)
+                else
+                    UI:SelectLookupItem(e.dbKey)
+                end
+            end
+        end)
+
+        row._selBg, row._icon, row._item, row._price, row._avg7, row._vs7, row._age =
+            selBg, icon, rItem, rPrice, rAvg7, rVs7, rAge
+        row:Hide()
+        self.lookupRows[i] = row
+    end
+
+    local histPane = CreateFrame("Frame", nil, pageLookup, BACKDROP_TEMPLATE)
+    histPane:SetPoint("TOPLEFT", lookupPane, "BOTTOMLEFT", 0, -8)
+    histPane:SetPoint("BOTTOMRIGHT", -14, 12)
+    if histPane.SetClipsChildren then histPane:SetClipsChildren(true) end
+    if histPane.EnableMouseWheel then histPane:EnableMouseWheel(true) end
+    histPane:SetScript("OnMouseWheel", function(_, delta)
+        UI.histOffset = (UI.histOffset or 0) - (delta or 0) * 2
+        UI:RefreshLookupView()
+    end)
+    leatherBox(histPane, 0.92, 0.64, 0.50, 0.28)
+    f._histPane = histPane
+
+    local histTitle = histPane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    histTitle:SetPoint("TOPLEFT", 10, -8)
+    histTitle:SetTextColor(0.95, 0.82, 0.44, 1)
+    histTitle:SetText("PRICE FLUCTUATION HISTORY")
+    f._histTitle = histTitle
+
+    local histMeta = histPane:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    histMeta:SetPoint("TOPRIGHT", -10, -8)
+    histMeta:SetTextColor(0.86, 0.80, 0.66, 1)
+    f._histMeta = histMeta
+
+    local hColDate = histPane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    hColDate:SetPoint("TOPLEFT", 10, -24)
+    hColDate:SetTextColor(0.74, 0.64, 0.44, 1)
+    hColDate:SetText("DATE")
+
+    local hColSpan = histPane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    hColSpan:SetPoint("TOPLEFT", 96, -24)
+    hColSpan:SetTextColor(0.74, 0.64, 0.44, 1)
+    hColSpan:SetText("DAILY RANGE")
+
+    local hColLow = histPane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    hColLow:SetPoint("TOPRIGHT", -166, -24)
+    hColLow:SetTextColor(0.74, 0.64, 0.44, 1)
+    hColLow:SetText("LOW")
+
+    local hColHigh = histPane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    hColHigh:SetPoint("TOPRIGHT", -66, -24)
+    hColHigh:SetTextColor(0.74, 0.64, 0.44, 1)
+    hColHigh:SetText("HIGH")
+
+    local hColQty = histPane:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    hColQty:SetPoint("TOPRIGHT", -10, -24)
+    hColQty:SetTextColor(0.74, 0.64, 0.44, 1)
+    hColQty:SetText("SEEN")
+
+    for i = 1, MAX_HIST_ROWS do
+        local hRow = CreateFrame("Frame", nil, histPane)
+        hRow:SetPoint("TOPLEFT", 8, -40 - (i - 1) * 17)
+        hRow:SetPoint("TOPRIGHT", -8, -40 - (i - 1) * 17)
+        hRow:SetHeight(16)
+
+        local dTxt = hRow:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        dTxt:SetPoint("LEFT", 2, 0)
+        dTxt:SetWidth(82)
+        if dTxt.SetJustifyH then dTxt:SetJustifyH("LEFT") end
+        dTxt:SetTextColor(0.92, 0.86, 0.72, 1)
+
+        local lowTxt = hRow:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        lowTxt:SetPoint("RIGHT", -158, 0)
+
+        local track = CreateFrame("Frame", nil, hRow)
+        track:SetHeight(7)
+        track:SetPoint("LEFT", 88, 0)
+        track:SetPoint("RIGHT", lowTxt, "LEFT", -12, 0)
+        local trackBg = track:CreateTexture(nil, "BACKGROUND")
+        trackBg:SetAllPoints(track)
+        trackBg:SetColorTexture(0.10, 0.08, 0.06, 0.85)
+        local bar = track:CreateTexture(nil, "ARTWORK")
+        bar:SetHeight(7)
+        bar:SetPoint("LEFT", track, "LEFT", 0, 0)
+        bar:SetWidth(12)
+        bar:SetColorTexture(0.88, 0.70, 0.30, 0.90)
+
+        local highTxt = hRow:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        highTxt:SetPoint("RIGHT", -58, 0)
+
+        local qtyTxt = hRow:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        qtyTxt:SetPoint("RIGHT", -2, 0)
+        qtyTxt:SetTextColor(0.80, 0.74, 0.60, 1)
+
+        hRow._date, hRow._track, hRow._bar, hRow._low, hRow._high, hRow._qty =
+            dTxt, track, bar, lowTxt, highTxt, qtyTxt
+        hRow:Hide()
+        self.histRows[i] = hRow
+    end
+
+    -- 4 classic bottom tabs anchored below the main frame
     local tabMap = makeBottomTab(f, "Sync Globe", function() UI:SelectTab("map") end)
     tabMap:SetPoint("TOPLEFT", f, "BOTTOMLEFT", 16, 4)
     local tabLive = makeBottomTab(f, "Live Activity", function() UI:SelectTab("live") end)
     tabLive:SetPoint("LEFT", tabMap, "RIGHT", 4, 0)
     local tabKpi = makeBottomTab(f, "Price Stats", function() UI:SelectTab("kpi") end)
     tabKpi:SetPoint("LEFT", tabLive, "RIGHT", 4, 0)
-    f._tabBtns = { map = tabMap, live = tabLive, kpi = tabKpi }
+    local tabLookup = makeBottomTab(f, "Market Lookup", function() UI:SelectTab("lookup") end)
+    tabLookup:SetPoint("LEFT", tabKpi, "RIGHT", 4, 0)
+    f._tabBtns = { map = tabMap, live = tabLive, kpi = tabKpi, lookup = tabLookup }
 
     -- Native WoW bottom-right resize grip (right-click resets size & scale)
     local grip = CreateFrame("Button", nil, f)
@@ -926,9 +2090,10 @@ function UI:Refresh()
     local s = AS.db and AS.db.settings or {}
     local q = t and t:QueueInfo() or { queued = 0, batchTotal = 0, batchSent = 0, activeEncoding = "ascii" }
 
-    local lastTs = AS:LastSyncAt()
-    local lastSyncStr = lastTs and (AS.ClockText(lastTs) .. " (" .. AS.RelAge(lastTs, true) .. ")") or "Never"
-    f._marketLbl:SetText(string.format("Realm: |cffffd100%s|r  |cff8c7e64·|r  Last sync: |cffe6f2ff%s|r", tostring(AS.marketKey or "?"), lastSyncStr))
+    f._marketLbl:SetText(string.format("Realm: |cffffd100%s|r", tostring(AS.marketKey or "?")))
+    if f._validityPill then
+        updatePillVisual(f._validityPill)
+    end
 
     local curMode = s.mode or "auto"
     if curMode == "realm" then curMode = "auto" end
@@ -962,13 +2127,17 @@ function UI:Refresh()
         return
     end
 
+    if self.activeTab == "lookup" then
+        self:RefreshLookupView()
+        return
+    end
+
     local peers = t and t:GetOnlinePeers() or {}
     local stats = t and t.stats or {}
     local applied = b and b.appliedTotal or 0
     local myCount = b and b:GetDBItemCount() or 0
 
     if self.activeTab == "live" then
-        -- Live Activity cards
         f._cardPeers._value:SetText(tostring(#peers))
         f._cardPeers._sub:SetText("You: " .. AS.FmtCount(myCount) .. " items")
         f._cardSynced._value:SetText(AS.FmtCount(applied))
@@ -985,7 +2154,6 @@ function UI:Refresh()
         if maxW <= 1 then maxW = 100 end
         f._barFill:SetWidth(math.max(1, maxW * pct))
 
-        -- Online allies list
         local meName = AS:PlayerName()
         local row1 = self.peerRows[1]
         if row1 then
@@ -999,7 +2167,10 @@ function UI:Refresh()
             local row = self.peerRows[i]
             local p = (i <= maxPeerRows) and peers[i - 1] or nil
             if p then
-                if p.via == "bnet" then
+                local sp = AS.MapUI and AS.MapUI.sessionPeers and AS.MapUI.sessionPeers[p.name]
+                if sp and sp.r then
+                    row._dot:SetColorTexture(sp.r, sp.g, sp.b, 1)
+                elseif p.via == "bnet" then
                     row._dot:SetColorTexture(0.68, 0.48, 1.0, 1)
                 else
                     row._dot:SetColorTexture(0.32, 0.88, 0.48, 1)
@@ -1014,7 +2185,6 @@ function UI:Refresh()
             end
         end
 
-        -- Dispatch log
         local maxFeedRows = self.visibleFeedRows or 16
         for i = 1, MAX_FEED_ROWS do
             local line = self.feedRows[i]
@@ -1031,26 +2201,42 @@ function UI:Refresh()
         return
     end
 
-    -- Price Stats (kpi tab)
+    -- Price Stats (kpi tab): Database Validity KPIs + Full Scan + Recent Syncs + Latest Received
     local m = AS:Metrics() or {}
     local lifeSent = m.totalItemsSent or 0
     local lifeRecv = m.totalItemsRecv or 0
-    local lifeTxP = m.totalPacketsSent or 0
-    local lifeRxP = m.totalPacketsRecv or 0
     local lifeScans = m.localFullScans or 0
-    local lifeAvg = lifeTxP > 0 and string.format("%s / msg", AS.FmtCount(lifeSent / lifeTxP)) or "–"
+    local lastTs = AS:LastSyncAt()
 
-    f._kpiSent._value:SetText(AS.FmtCount(lifeSent))
-    f._kpiSent._sub:SetText("Today: " .. AS.FmtCount(stats.itemsSent or 0))
-    f._kpiRecv._value:SetText(AS.FmtCount(lifeRecv))
-    f._kpiRecv._sub:SetText("Today: " .. AS.FmtCount(applied))
-    f._kpiScans._value:SetText(tostring(lifeScans))
-    f._kpiScans._sub:SetText("This session: " .. tostring(b and b.sessionScans or 0))
-    f._kpiDensity._value:SetText(lifeAvg)
-    f._kpiDensity._sub:SetText(string.format("Messages: %s / %s", AS.FmtCount(lifeTxP), AS.FmtCount(lifeRxP)))
+    local _, hr, hg, hb, _, healthTitle, healthSub, baseTs, baseOwn, baseItems = AS:DatabaseValidityInfo()
+    f._kpiHealth._value:SetTextColor(hr, hg, hb, 1)
+    f._kpiHealth._value:SetText(healthTitle)
+    f._kpiHealth._sub:SetText(healthSub)
+
+    local freshTotal = 0
+    if b and b.CountRecentPrices then
+        freshTotal = b:CountRecentPrices(7200)
+    end
+    f._kpiFresh._value:SetText(AS.FmtCount(freshTotal) .. " items")
+    if myCount > 0 then
+        local pctFresh = math.max(0, math.min(1, freshTotal / math.max(myCount, freshTotal)))
+        f._kpiFresh._sub:SetText(string.format("of %s in DB (%d%%)", AS.FmtCount(myCount), math.floor(pctFresh * 100 + 0.5)))
+        local fw = (f._freshBarBg and f._freshBarBg.GetWidth and f._freshBarBg:GetWidth()) or 100
+        if fw <= 1 then fw = 100 end
+        if f._freshBarFill then
+            f._freshBarFill:SetWidth(math.max(1, fw * pctFresh))
+        end
+    else
+        f._kpiFresh._sub:SetText("0 items in DB")
+        if f._freshBarFill then f._freshBarFill:SetWidth(1) end
+    end
+
+    f._kpiRecv._value:SetText(AS.FmtCount(applied))
+    f._kpiRecv._sub:SetText("Lifetime: " .. AS.FmtCount(lifeRecv))
+    f._kpiSent._value:SetText(AS.FmtCount(stats.itemsSent or 0))
+    f._kpiSent._sub:SetText(string.format("Scans: %d · Total: %s", lifeScans, AS.FmtCount(lifeSent)))
 
     local ls = m.lastScan
-    local baseTs, baseOwn, baseItems = AS:FullScanBaselineAt()
     if baseTs and (not ls or baseTs > (ls.ts or 0)) then
         local countLbl = (baseItems and baseItems > 0) and (AS.FmtCount(baseItems) .. " items") or "Full DB scan"
         f._scanLine1:SetText(countLbl .. (baseOwn and " (Your scan)" or " (Synced)"))
@@ -1105,6 +2291,7 @@ function UI:Refresh()
         local entry = (i <= maxRows) and recent[i] or nil
         if entry then
             row._itemID = entry.id
+            row._dbKey = entry.dbKey or (AS.Codec and AS.Codec.FormatDBKey(entry.id, entry.keyKind or 0, entry.keyExtra))
             row._item:SetText(resolveItemLabel(entry))
             row._price:SetText(fmtMoney(entry.price))
             row._qty:SetText("x" .. tostring(entry.qty or 1))
@@ -1113,6 +2300,7 @@ function UI:Refresh()
             row:Show()
         else
             row._itemID = nil
+            row._dbKey = nil
             row:Hide()
         end
     end
@@ -1123,6 +2311,9 @@ function UI:Show()
     if not f then return end
     f:Show()
     self:Reflow()
+    if self.activeTab == "lookup" and self.lookupDirty then
+        self:RunLookupSearch()
+    end
     self:Refresh()
 end
 
@@ -1132,9 +2323,7 @@ function UI:Toggle()
     if f:IsShown() then
         f:Hide()
     else
-        f:Show()
-        self:Reflow()
-        self:Refresh()
+        self:Show()
     end
 end
 
@@ -1143,36 +2332,13 @@ end
 ---------------------------------------------------------------------------
 function UI:UpdateAHBadge()
     local b = self.ahBadge
-    if not b or not b:IsShown() then return end
-    local baseTs = AS:FullScanBaselineAt()
-    local mode = (AS.db and AS.db.settings and AS.db.settings.mode) or "auto"
-    local t = time()
-    local r, g, bc, label
-    if AS:IsNeutralAH() then
-        r, g, bc = 1.0, 0.72, 0.25
-        label = "EzSync: Paused (Neutral AH)"
-    elseif mode == "off" then
-        r, g, bc = 0.60, 0.58, 0.54
-        label = "EzSync: Off"
-    elseif baseTs and (t - baseTs) < 7200 then
-        r, g, bc = 0.34, 0.92, 0.54
-        label = "EzSync DB: " .. (AS.FmtPreciseAge(baseTs) or "just now")
-    elseif baseTs and (t - baseTs) <= AS.MAX_AGE_SECONDS then
-        r, g, bc = 1.0, 0.80, 0.28
-        label = "EzSync DB: " .. (AS.FmtPreciseAge(baseTs) or AS.RelAge(baseTs, true))
-    elseif baseTs then
-        r, g, bc = 1.0, 0.48, 0.34
-        label = "EzSync DB: " .. AS.RelAge(baseTs, true)
-    else
-        r, g, bc = 1.0, 0.48, 0.34
-        label = "EzSync DB: No scan"
+    if not b then return end
+    if AS.db and AS.db.settings and AS.db.settings.showAHBadge == false then
+        b:Hide()
+        return
     end
-    b._dot:SetColorTexture(r, g, bc, 1)
-    b._text:SetText(label)
-    if b._text.GetStringWidth then
-        local w = b._text:GetStringWidth() or 120
-        b:SetWidth(math.max(125, math.min(220, w + 26)))
-    end
+    if not b:IsShown() then return end
+    updatePillVisual(b)
 end
 
 local function raiseBadgeLevel(btn, ahFrame)
@@ -1242,75 +2408,25 @@ local function positionAHBadge(btn, ahFrame)
 end
 
 function UI:AttachAHBadge()
+    if AS.db and AS.db.settings and AS.db.settings.showAHBadge == false then
+        if self.ahBadge then self.ahBadge:Hide() end
+        return nil
+    end
     local ahFrame = rawget(_G, "AuctionHouseFrame")
     if not ahFrame then return nil end
 
     local btn = self.ahBadge
     if not btn then
-        btn = CreateFrame("Button", "AuctionatorEzSyncAHBadge", ahFrame, BACKDROP_TEMPLATE)
-        btn:SetSize(160, 18)
-        if btn.SetBackdrop then
-            btn:SetBackdrop({
-                bgFile = "Interface\\Buttons\\WHITE8X8",
-                edgeFile = "Interface\\Buttons\\WHITE8X8",
-                edgeSize = 1,
-                insets = { left = 1, right = 1, top = 1, bottom = 1 },
-            })
-            btn:SetBackdropColor(0.08, 0.06, 0.04, 0.90)
-            btn:SetBackdropBorderColor(0.68, 0.54, 0.26, 0.95)
-        end
-
-        local dot = btn:CreateTexture(nil, "OVERLAY")
-        dot:SetSize(7, 7)
-        dot:SetPoint("LEFT", 7, 0)
-        dot:SetColorTexture(0.60, 0.58, 0.54, 1)
-
-        local txt = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        txt:SetPoint("LEFT", dot, "RIGHT", 5, 0)
-        txt:SetTextColor(0.95, 0.90, 0.78, 1)
-        txt:SetText("EzSync DB: No scan")
-
-        btn._dot = dot
-        btn._text = txt
-
-        btn:SetScript("OnClick", function()
+        btn = makePillButton(ahFrame, "AuctionatorEzSyncAHBadge", function()
             UI:Toggle()
         end)
         btn:SetScript("OnEnter", function(selfBtn)
             if selfBtn.SetBackdropBorderColor then
                 selfBtn:SetBackdropBorderColor(1.0, 0.84, 0.36, 1.0)
             end
-            if not (GameTooltip and GameTooltip.SetOwner) then return end
-            GameTooltip:SetOwner(selfBtn, "ANCHOR_BOTTOMLEFT")
-            GameTooltip:AddLine("Auctionator EzSync  v" .. AS.version, 1.0, 0.82, 0.0)
-            local baseTs, isOwn = AS:FullScanBaselineAt()
-            if baseTs then
-                local age = AS.FmtPreciseAge(baseTs) or AS.RelAge(baseTs, true)
-                local src = isOwn and "Your scan" or "Synced"
-                GameTooltip:AddDoubleLine("Full DB Scan:", AS.ClockText(baseTs, true) .. " (" .. age .. ") – " .. src, 0.82, 0.76, 0.62, 1, 1, 1)
-            else
-                GameTooltip:AddDoubleLine("Full DB Scan:", "None yet", 0.82, 0.76, 0.62, 1.0, 0.55, 0.35)
-            end
-            local lastSync = AS:LastSyncAt()
-            if lastSync then
-                GameTooltip:AddDoubleLine("Latest Sync:", AS.ClockText(lastSync, true) .. " (" .. AS.RelAge(lastSync, true) .. ")", 0.82, 0.76, 0.62, 0.52, 0.92, 0.70)
-            else
-                GameTooltip:AddDoubleLine("Latest Sync:", "Never", 0.82, 0.76, 0.62, 0.76, 0.70, 0.56)
-            end
-            if AS.Bridge and AS.Bridge.CountRecentPrices then
-                local recentTotal, recentSynced = AS.Bridge:CountRecentPrices(7200)
-                local suffix = recentSynced > 0 and (" (" .. AS.FmtCount(recentSynced) .. " synced)") or ""
-                GameTooltip:AddDoubleLine("Fresh Prices (2h):", AS.FmtCount(recentTotal) .. " unique" .. suffix, 0.82, 0.76, 0.62, 0.52, 0.92, 0.70)
-            end
-            if AS.Transport then
-                local statusText = AS.Transport:StatusLabel()
-                local peers = AS.Transport:GetOnlinePeers()
-                GameTooltip:AddDoubleLine("Status:", tostring(statusText), 0.82, 0.76, 0.62, 0.95, 0.88, 0.70)
-                GameTooltip:AddDoubleLine("Online Allies:", tostring(#peers), 0.82, 0.76, 0.62, 1, 1, 1)
-            end
-            GameTooltip:AddLine(" ")
-            GameTooltip:AddLine("Click to open Auctionator EzSync.", 0.62, 0.80, 1.0)
-            GameTooltip:Show()
+            showValidityTooltip(selfBtn, "ANCHOR_BOTTOMLEFT", {
+                { "Click to open Auctionator EzSync.", 0.62, 0.80, 1.0 },
+            })
         end)
         btn:SetScript("OnLeave", function(selfBtn)
             if selfBtn.SetBackdropBorderColor then
@@ -1347,6 +2463,36 @@ function UI:AttachAHBadge()
     return btn
 end
 
+AS:RegisterCallback("DB_READY", function()
+    UI:RegisterSettingsPanel()
+end)
+
+AS:On("PLAYER_LOGIN", function()
+    UI:RegisterSettingsPanel()
+    UI:CreateMinimapButton()
+end)
+
+AS:On("PLAYER_ENTERING_WORLD", function()
+    UI:UpdateMinimapButton()
+    if AS.db and not AS.db.seenWelcome100 and not UI.welcomeScheduled then
+        UI.welcomeScheduled = true
+        if C_Timer and C_Timer.After then
+            C_Timer.After(2.5, function()
+                UI:ShowWelcome(false)
+            end)
+        else
+            UI:ShowWelcome(false)
+        end
+    end
+end)
+
+AS:On("PLAYER_REGEN_ENABLED", function()
+    if UI.welcomeWaitCombat then
+        UI.welcomeWaitCombat = false
+        UI:ShowWelcome(false)
+    end
+end)
+
 AS:On("AUCTION_HOUSE_SHOW", function()
     UI:AttachAHBadge()
 end)
@@ -1364,6 +2510,9 @@ function UI:ScheduleRefresh()
     if self.ahBadge and self.ahBadge:IsShown() then
         self:UpdateAHBadge()
     end
+    if self.minimapBtn then
+        self:UpdateMinimapButton()
+    end
     if not self.frame or not self.frame:IsShown() then return end
     if C_Timer and C_Timer.After then
         if self.refreshPending then return end
@@ -1376,6 +2525,13 @@ function UI:ScheduleRefresh()
         self:Refresh()
     end
 end
+
+AS:RegisterCallback("STATS_UPDATED", function()
+    UI.lookupDirty = true
+    if UI.frame and UI.frame:IsShown() and UI.activeTab == "lookup" then
+        UI:RunLookupSearch()
+    end
+end)
 
 for _, evt in ipairs({ "FEED_UPDATED", "PEERS_UPDATED", "STATS_UPDATED", "SETTINGS_CHANGED", "HOUSE_CHANGED" }) do
     AS:RegisterCallback(evt, function() UI:ScheduleRefresh() end)

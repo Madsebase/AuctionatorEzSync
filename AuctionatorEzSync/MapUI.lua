@@ -16,7 +16,11 @@ local MapUI = {
     motes = {},         -- 10 drifting ambient stardust motes
     peerNodes = {},
     peerLinks = {},     -- [i] = { l1, l2, l3 } curved Bezier arc segments (adaptive LOD)
+    meshLines = {},     -- subtle constellation filaments linking neighboring wisps
     peerByName = {},
+    sessionPeers = {},  -- peerName -> { order, colorIdx, r, g, b, sx, sy, sz, tx, ty, tz }
+    nextPeerOrder = 1,
+    colorSeed = nil,
     linkFlash = {},     -- peerName -> { t, dur, r, g, b }
     orbs = {},
     ripples = {},
@@ -54,21 +58,22 @@ local TWO_PI = math.pi * 2
 local GOLDEN_ANGLE = math.pi * (3 - math.sqrt(5))
 local ANIM_INTERVAL = 0.05 -- 20 Hz cap: negligible CPU overhead
 
--- 8 classic Warcraft trade & guild emblems matching the CurseForge globe art.
-local PEER_ICONS = {
-    "Interface\\Icons\\INV_Misc_Coin_01",
-    "Interface\\Icons\\Trade_BlackSmithing",
-    "Interface\\Icons\\INV_Shield_04",
-    "Interface\\Icons\\INV_Drink_05",
-    "Interface\\Icons\\INV_Misc_Gem_Diamond_02",
-    "Interface\\Icons\\Trade_Engineering",
-    "Interface\\Icons\\INV_Feather_05",
-    "Interface\\Icons\\INV_Crown_01",
+-- 8 vivid Warcraft arcane wisp & leyline hues (session-locked per ally until logout).
+local WISP_PALETTE = {
+    { 0.30, 0.96, 0.62, "Emerald"  },
+    { 0.78, 0.48, 1.00, "Amethyst" },
+    { 1.00, 0.80, 0.28, "Solar"    },
+    { 0.32, 0.84, 1.00, "Astral"   },
+    { 1.00, 0.46, 0.68, "Rose"     },
+    { 0.64, 0.96, 0.34, "Wildwisp" },
+    { 1.00, 0.60, 0.24, "Amber"    },
+    { 0.56, 0.68, 1.00, "Moonlit"  },
 }
 
+local MAX_MESH_LINES = 16
 local TEX_STAR = "Interface\\Cooldown\\star4"
 local TEX_MASK = "Interface\\CharacterFrame\\TempPortraitAlphaMask"
-local TEX_CENTER_ICON = "Interface\\Icons\\INV_Misc_Coin_02"
+local TEX_CENTER_ICON = AS.TEX_GLOBE_ICON or "Interface\\AddOns\\AuctionatorEzSync\\Media\\GlobeCoin"
 local TEX_MARBLE = "Interface\\FrameGeneral\\UI-Background-Marble"
 local TEX_BORDER = "Interface\\Tooltips\\UI-Tooltip-Border"
 
@@ -143,17 +148,34 @@ local function addMedallionRings(parent, iconSize, rimR, rimG, rimB, outerPad)
     return outer, inner
 end
 
-local function hashStr(s)
-    local h = 17
-    s = tostring(s or "")
-    for i = 1, #s do
-        h = (h * 31 + s:byte(i)) % 1000003
+local function pickSessionWispColor()
+    if not MapUI.colorSeed then
+        MapUI.colorSeed = math.random(0, #WISP_PALETTE - 1)
     end
-    return h
+    local used = {}
+    for _, sp in pairs(MapUI.sessionPeers) do
+        if sp.colorIdx then used[sp.colorIdx] = (used[sp.colorIdx] or 0) + 1 end
+    end
+    -- Prefer least-used hues first, breaking ties randomly so every session feels alive.
+    local minUse = nil
+    local candidates = {}
+    for idx = 1, #WISP_PALETTE do
+        local u = used[idx] or 0
+        if minUse == nil or u < minUse then
+            minUse = u
+            candidates = { idx }
+        elseif u == minUse then
+            candidates[#candidates + 1] = idx
+        end
+    end
+    local chosen = candidates[math.random(1, #candidates)] or ((MapUI.colorSeed % #WISP_PALETTE) + 1)
+    MapUI.colorSeed = MapUI.colorSeed + 1
+    local c = WISP_PALETTE[chosen]
+    return chosen, c[1], c[2], c[3]
 end
 
 local function makeLine(parent, layer, thick, r, g, b, a)
-    if type(parent.CreateLine) ~= "function" then return nil end
+    if not parent.CreateLine then return nil end
     local l = parent:CreateLine(nil, layer)
     if l.SetThickness then l:SetThickness(thick or 1) end
     if l.SetColorTexture then l:SetColorTexture(r, g, b, a) end
@@ -300,13 +322,13 @@ local function buildCenter(canvas)
     glow:SetPoint("CENTER", c, "CENTER", 0, 0)
     glow:SetVertexColor(1.0, 0.88, 0.46, 0.56)
 
-    addMedallionRings(c, 40, 0.96, 0.78, 0.34, 8)
+    addMedallionRings(c, 44, 0.96, 0.78, 0.34, 8)
 
     local icon = c:CreateTexture(nil, "ARTWORK")
     icon:SetTexture(TEX_CENTER_ICON)
-    icon:SetSize(40, 40)
+    icon:SetSize(44, 44)
     icon:SetPoint("CENTER", c, "CENTER", 0, 0)
-    if icon.SetTexCoord then icon:SetTexCoord(0.07, 0.93, 0.07, 0.93) end
+    if icon.SetTexCoord then icon:SetTexCoord(0.05, 0.95, 0.05, 0.95) end
     applyCircleMask(c, icon)
 
     local nameLbl = c:CreateFontString(nil, "OVERLAY", "GameFontNormal")
@@ -329,6 +351,13 @@ end
 local function buildPeerPools(canvas)
     MapUI.peerLinks = {}
     MapUI.peerNodes = {}
+    MapUI.meshLines = {}
+    for mIdx = 1, MAX_MESH_LINES do
+        local ml = makeLine(canvas, "BACKGROUND", 1.0, 0.70, 0.80, 1.0, 0.10)
+        if ml then ml:Hide() end
+        MapUI.meshLines[mIdx] = ml
+    end
+
     for i = 1, MAX_NODES do
         local segs = {}
         for s = 1, LINK_SEGS do
@@ -342,36 +371,57 @@ local function buildPeerPools(canvas)
         node:SetSize(38, 38)
         node:EnableMouse(true)
 
+        -- Layered luminous Arcane Wisp / Celestial Star (replaces random RPG item icons)
         local glow = node:CreateTexture(nil, "BACKGROUND")
         glow:SetTexture(TEX_STAR)
         if glow.SetBlendMode then glow:SetBlendMode("ADD") end
         glow:SetSize(56, 56)
         glow:SetPoint("CENTER", node, "CENTER", 0, 0)
-        glow:SetVertexColor(0.90, 0.74, 0.34, 0.24)
+        glow:SetVertexColor(0.90, 0.74, 0.34, 0.30)
 
-        local outer, _ = addMedallionRings(node, 26, 0.88, 0.70, 0.32, 7)
+        local bnetHalo = node:CreateTexture(nil, "BORDER", nil, 0)
+        bnetHalo:SetTexture(TEX_MASK)
+        if bnetHalo.SetBlendMode then bnetHalo:SetBlendMode("ADD") end
+        bnetHalo:SetSize(22, 22)
+        bnetHalo:SetPoint("CENTER", node, "CENTER", 0, 0)
+        bnetHalo:SetVertexColor(0.76, 0.56, 1.0, 0.24)
+        bnetHalo:Hide()
 
-        local icon = node:CreateTexture(nil, "ARTWORK")
-        icon:SetSize(26, 26)
-        icon:SetPoint("CENTER", node, "CENTER", 0, 0)
-        if icon.SetTexCoord then icon:SetTexCoord(0.07, 0.93, 0.07, 0.93) end
-        applyCircleMask(node, icon)
+        local rays = node:CreateTexture(nil, "BORDER", nil, 1)
+        rays:SetTexture(TEX_STAR)
+        if rays.SetBlendMode then rays:SetBlendMode("ADD") end
+        rays:SetSize(32, 32)
+        rays:SetPoint("CENTER", node, "CENTER", 0, 0)
+        if rays.SetRotation then pcall(rays.SetRotation, rays, math.pi * 0.25) end
+
+        local flare = node:CreateTexture(nil, "ARTWORK")
+        flare:SetTexture(TEX_STAR)
+        if flare.SetBlendMode then flare:SetBlendMode("ADD") end
+        flare:SetSize(28, 28)
+        flare:SetPoint("CENTER", node, "CENTER", 0, 0)
+
+        local core = node:CreateTexture(nil, "OVERLAY")
+        core:SetTexture(TEX_MASK)
+        if core.SetBlendMode then core:SetBlendMode("ADD") end
+        core:SetSize(10, 10)
+        core:SetPoint("CENTER", node, "CENTER", 0, 0)
 
         local nameLbl = node:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        nameLbl:SetPoint("TOP", node, "BOTTOM", 0, -1)
-        nameLbl:SetTextColor(1.0, 0.93, 0.74, 1)
+        nameLbl:SetPoint("TOP", node, "BOTTOM", 0, 2)
+        nameLbl:SetTextColor(1.0, 0.94, 0.80, 1)
 
         local subLbl = node:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
         subLbl:SetPoint("TOP", nameLbl, "BOTTOM", 0, -1)
-        subLbl:SetTextColor(0.50, 0.94, 0.66, 0.95)
+        subLbl:SetTextColor(0.78, 0.90, 0.82, 0.92)
 
         node:SetScript("OnEnter", function(selfNode)
             local p = selfNode._peer
             if not p or not GameTooltip or not GameTooltip.SetOwner then return end
             GameTooltip:SetOwner(selfNode, "ANCHOR_RIGHT")
-            GameTooltip:AddLine(tostring(p.name), 1.0, 0.82, 0.0)
+            local cr, cg, cb = selfNode._cr or 1.0, selfNode._cg or 0.82, selfNode._cb or 0.25
+            GameTooltip:AddLine(tostring(p.name), cr, cg, cb)
             local viaText = p.via == "bnet" and "Battle.net" or "Hidden Channel"
-            GameTooltip:AddDoubleLine("Connection:", viaText, 0.82, 0.76, 0.62, p.via == "bnet" and 0.74 or 0.95, p.via == "bnet" and 0.52 or 0.88, p.via == "bnet" and 1.0 or 0.70)
+            GameTooltip:AddDoubleLine("Connection:", viaText, 0.82, 0.76, 0.62, p.via == "bnet" and 0.78 or 0.95, p.via == "bnet" and 0.58 or 0.88, p.via == "bnet" and 1.0 or 0.70)
             GameTooltip:AddDoubleLine("Items Known:", AS.FmtCount(p.items or 0), 0.82, 0.76, 0.62, 1, 1, 1)
             GameTooltip:AddDoubleLine("Received From:", AS.FmtCount(p.shared or 0), 0.82, 0.76, 0.62, 0.36, 0.92, 0.54)
             local dataText = p.lastDataAt and (AS.ClockText(p.lastDataAt, true) .. " (" .. AS.RelAge(p.lastDataAt, true) .. ")") or "None yet"
@@ -388,20 +438,27 @@ local function buildPeerPools(canvas)
         node:SetScript("OnClick", function(selfNode)
             local p = selfNode._peer
             if not p then return end
-            MapUI:FlashLink(p.name, 0.52, 0.76, 1.0, 1.3)
-            MapUI:SpawnRipple(selfNode._x or 0, selfNode._y or 0, 0.52, 0.76, 1.0, 1.0)
+            local cr = math.min(1, (selfNode._cr or 0.52) + 0.20)
+            local cg = math.min(1, (selfNode._cg or 0.76) + 0.20)
+            local cb = math.min(1, (selfNode._cb or 1.00) + 0.20)
+            MapUI:FlashLink(p.name, cr, cg, cb, 1.3)
+            MapUI:SpawnRipple(selfNode._x or 0, selfNode._y or 0, cr, cg, cb, 1.0)
             if AS.Transport then
                 AS.Transport:RequestSync(nil, p.bnetID)
             end
         end)
 
         node._glow = glow
-        node._rim = outer
-        node._icon = icon
+        node._bnetHalo = bnetHalo
+        node._rays = rays
+        node._icon = flare
+        node._core = core
         node._name = nameLbl
         node._sub = subLbl
+        node._cr, node._cg, node._cb = 1.0, 0.80, 0.30
         node._x, node._y, node._z = 0, 0, 0
         node._sx, node._sy, node._sz = 0, 0, 1
+        node._tx, node._ty, node._tz = 0, 0, 1
         node._cx, node._cy = 0, 0
         node._curveSign = (i % 2 == 0) and 1 or -1
         node._phase = i * 1.17
@@ -530,17 +587,18 @@ function MapUI:OnNetFX(dir, peerName, kind, count)
 
     if dir == "tx" then
         local r, g, b = 1.0, 0.80, 0.25
-        if kind == "BNET" then
-            r, g, b = 0.72, 0.50, 1.0
-        elseif kind == "S1" or kind == "H1" then
+        if kind == "S1" or kind == "H1" then
             r, g, b = 0.45, 0.78, 1.0
         end
         local spawned = 0
         for name, node in pairs(self.peerByName) do
             if node and node:IsShown() then
                 if kind ~= "BNET" or (node._peer and node._peer.via == "bnet") then
-                    self:SpawnOrb(0, 0, node._x or 0, node._y or 0, r, g, b, 0.88, name, false)
-                    self:FlashLink(name, r, g, b, 1.4)
+                    local nr = node._cr or r
+                    local ng = node._cg or g
+                    local nb = node._cb or b
+                    self:SpawnOrb(0, 0, node._x or 0, node._y or 0, nr, ng, nb, 0.88, name, false)
+                    self:FlashLink(name, math.min(1, nr + 0.16), math.min(1, ng + 0.16), math.min(1, nb + 0.16), 1.4)
                     spawned = spawned + 1
                     if spawned >= 8 then break end
                 end
@@ -550,22 +608,22 @@ function MapUI:OnNetFX(dir, peerName, kind, count)
             self:SpawnRipple(0, 0, r, g, b, 1.1)
         end
     elseif dir == "rx" then
-        local r, g, b = 0.28, 0.94, 0.56
-        if kind == "BNET" then
-            r, g, b = 0.72, 0.50, 1.0
-        elseif kind == "H1" or kind == "S1" then
-            r, g, b = 0.55, 0.78, 1.0
-        end
         local node = peerName and self.peerByName[peerName]
+        local r = (node and node._cr) or 0.30
+        local g = (node and node._cg) or 0.94
+        local b = (node and node._cb) or 0.58
         if node and node:IsShown() then
-            self:SpawnOrb(node._x or 0, node._y or 0, 0, 0, r, g, b, 0.82, peerName, true)
-            self:FlashLink(peerName, r, g, b, 1.4)
+            local br = math.min(1, r + 0.16)
+            local bg = math.min(1, g + 0.16)
+            local bb = math.min(1, b + 0.16)
+            self:SpawnOrb(node._x or 0, node._y or 0, 0, 0, br, bg, bb, 0.82, peerName, true)
+            self:FlashLink(peerName, br, bg, bb, 1.4)
         else
             self:SpawnRipple(0, 0, r, g, b, 0.95)
         end
         if (kind == "P1" or kind == "P2" or kind == "P4" or kind == "BNET") and (count or 0) > 0 then
             self:SpawnRipple(0, 0, r, g, b, 0.95)
-            self:SpawnPopup("+" .. tostring(count), 0, 38, r, math.min(1, g + 0.15), math.min(1, b + 0.15))
+            self:SpawnPopup("+" .. tostring(count), 0, 38, math.min(1, r + 0.20), math.min(1, g + 0.20), math.min(1, b + 0.20))
         end
     end
 end
@@ -660,18 +718,31 @@ function MapUI:RenderSphere(dt)
         end
     end
 
-    -- 5) Project peer nodes & curved quadratic Bezier leyline arcs (adaptive LOD)
+    -- 5) Project peer wisp nodes, matching player-colored Bezier leylines, and subtle mesh filaments
     local baseLvl = self.baseLevel
     local useCurved = self.activeCount <= LOD_CURVE_THRESHOLD
+    local ease = (dt and dt > 0) and math.min(1, dt * 4.5) or 1
+    local activeShown = 0
     for i = 1, MAX_NODES do
         local node = self.peerNodes[i]
         local segs = self.peerLinks[i]
         if node and node:IsShown() and node._peer then
+            activeShown = activeShown + 1
+            if ease < 1 then
+                node._sx = node._sx + (node._tx - node._sx) * ease
+                node._sy = node._sy + (node._ty - node._sy) * ease
+                node._sz = node._sz + (node._tz - node._sz) * ease
+                local norm = math.sqrt(node._sx * node._sx + node._sy * node._sy + node._sz * node._sz)
+                if norm > 0.001 then
+                    node._sx, node._sy, node._sz = node._sx / norm, node._sy / norm, node._sz / norm
+                end
+            end
+
             local x, y, z = project3D(node._sx, node._sy, node._sz, cy, sy, cp, sp, rad)
             node._x, node._y, node._z = x, y, z
             local depth = (z + 1) * 0.5
             local scale = 0.78 + depth * 0.28
-            local alpha = 0.44 + depth * 0.56
+            local alpha = 0.46 + depth * 0.54
 
             if node.SetScale then node:SetScale(scale) end
             node:ClearAllPoints()
@@ -681,16 +752,21 @@ function MapUI:RenderSphere(dt)
                 node:SetFrameLevel(z >= 0 and (baseLvl + 6) or (baseLvl + 1))
             end
 
-            local isBn = node._peer.via == "bnet"
-            local isSharer = (node._peer.shared or 0) > 0
-            local lr, lg, lb = 0.90, 0.72, 0.32
-            if isBn then
-                lr, lg, lb = 0.74, 0.50, 1.0
-            elseif isSharer then
-                lr, lg, lb = 0.34, 0.90, 0.58
+            -- Subtle wisp twinkle / breathing
+            local twinkle = 0.86 + 0.14 * math.sin(tNow * 2.6 + node._phase)
+            if node._glow then
+                node._glow:SetAlpha(0.24 + 0.14 * twinkle)
             end
-            local thick = 1.0 + depth * 0.9
-            local la = 0.16 + depth * 0.32
+            if node._rays and node._rays.SetRotation then
+                pcall(node._rays.SetRotation, node._rays, math.pi * 0.25 + tNow * 0.32 * node._curveSign)
+            end
+
+            -- Leyline inherits this player's session-locked wisp color
+            local lr = node._cr or 0.90
+            local lg = node._cg or 0.72
+            local lb = node._cb or 0.32
+            local thick = 1.15 + depth * 0.95
+            local la = 0.22 + depth * 0.40
 
             local fl = self.linkFlash[node._peer.name]
             if fl then
@@ -700,8 +776,8 @@ function MapUI:RenderSphere(dt)
                     self.linkFlash[node._peer.name] = nil
                 else
                     lr, lg, lb = fl.r, fl.g, fl.b
-                    thick = 1.8 + frac * 2.0
-                    la = 0.40 + frac * 0.58
+                    thick = 2.0 + frac * 2.1
+                    la = 0.46 + frac * 0.54
                 end
             end
 
@@ -737,6 +813,35 @@ function MapUI:RenderSphere(dt)
                         if segs[s] then segs[s]:Hide() end
                     end
                 end
+            end
+        end
+    end
+
+    -- 6) Subtle outer constellation mesh filaments connecting neighboring online wisps
+    local nMesh = (activeShown >= 3) and math.min(activeShown, MAX_MESH_LINES) or 0
+    for mIdx = 1, MAX_MESH_LINES do
+        local ml = self.meshLines[mIdx]
+        if ml then
+            if mIdx <= nMesh then
+                local nA = self.peerNodes[mIdx]
+                local nextIdx = (mIdx % nMesh) + 1
+                local nB = self.peerNodes[nextIdx]
+                if nA and nB and nA:IsShown() and nB:IsShown() and ml.SetStartPoint and ml.SetEndPoint then
+                    ml:SetStartPoint("CENTER", canvas, nA._x or 0, nA._y or 0)
+                    ml:SetEndPoint("CENTER", canvas, nB._x or 0, nB._y or 0)
+                    local dAvg = (((nA._z or 0) + (nB._z or 0)) * 0.5 + 1) * 0.5
+                    local mr = ((nA._cr or 0.8) + (nB._cr or 0.8)) * 0.5
+                    local mg = ((nA._cg or 0.8) + (nB._cg or 0.8)) * 0.5
+                    local mb = ((nA._cb or 0.8) + (nB._cb or 0.8)) * 0.5
+                    if ml.SetColorTexture then
+                        ml:SetColorTexture(mr, mg, mb, 0.05 + dAvg * 0.11)
+                    end
+                    ml:Show()
+                else
+                    ml:Hide()
+                end
+            else
+                ml:Hide()
             end
         end
     end
@@ -794,12 +899,51 @@ end
 function MapUI:SyncPeers()
     local canvas = self.canvas
     if not canvas then return end
-    local peers = AS.Transport and AS.Transport:GetOnlinePeers() or {}
+    local rawPeers = AS.Transport and AS.Transport:GetOnlinePeers() or {}
     local myCount = AS.Bridge and AS.Bridge:GetDBItemCount() or 0
     if self.center then
         self.center._name:SetText(AS:PlayerName())
         self.center._sub:SetText(AS.FmtCount(myCount) .. " items")
     end
+
+    -- Release session locks only for peers that actually expired offline; assign stable order & wisp color once per session.
+    local aliveMap = {}
+    for i = 1, #rawPeers do
+        local p = rawPeers[i]
+        if p and p.name then
+            aliveMap[p.name] = p
+            if not self.sessionPeers[p.name] then
+                local cIdx, cr, cg, cb = pickSessionWispColor()
+                self.sessionPeers[p.name] = {
+                    order = self.nextPeerOrder,
+                    colorIdx = cIdx,
+                    r = cr,
+                    g = cg,
+                    b = cb,
+                }
+                self.nextPeerOrder = self.nextPeerOrder + 1
+            end
+        end
+    end
+    for pName in pairs(self.sessionPeers) do
+        if not aliveMap[pName] then
+            self.sessionPeers[pName] = nil
+        end
+    end
+
+    -- Sort strictly by session arrival order so heartbeats/sync packets never make players swap places!
+    local peers = {}
+    for i = 1, #rawPeers do
+        peers[i] = rawPeers[i]
+    end
+    table.sort(peers, function(a, b)
+        local sa = a and a.name and self.sessionPeers[a.name]
+        local sb = b and b.name and self.sessionPeers[b.name]
+        local oa = (sa and sa.order) or 1e9
+        local ob = (sb and sb.order) or 1e9
+        if oa ~= ob then return oa < ob end
+        return tostring(a and a.name or "") < tostring(b and b.name or "")
+    end)
 
     self.peerByName = {}
     local lbl = (AS.Transport and (AS.Transport:StatusLabel())) or "network"
@@ -817,25 +961,41 @@ function MapUI:SyncPeers()
         local segs = self.peerLinks[i]
         local p = i <= n and peers[i] or nil
         if p then
-            local sx, sy, sz = spherePoint(i, n)
+            local tx, ty, tz = spherePoint(i, n)
+            local sp = self.sessionPeers[p.name]
+            local cr = (sp and sp.r) or 1.0
+            local cg = (sp and sp.g) or 0.80
+            local cb = (sp and sp.b) or 0.30
+            local samePeer = (node._peer and node._peer.name == p.name and node:IsShown())
             node._peer = p
-            node._sx, node._sy, node._sz = sx, sy, sz
-            local iconIdx = (hashStr(p.name) % #PEER_ICONS) + 1
-            node._icon:SetTexture(PEER_ICONS[iconIdx])
-            if p.via == "bnet" then
-                if node._rim then node._rim:SetVertexColor(0.74, 0.50, 1.0, 1) end
-                if node._glow then node._glow:SetVertexColor(0.68, 0.44, 1.0, 0.34) end
-            elseif (p.shared or 0) > 0 then
-                if node._rim then node._rim:SetVertexColor(0.92, 0.76, 0.34, 1) end
-                if node._glow then node._glow:SetVertexColor(0.30, 0.90, 0.56, 0.28) end
-            else
-                if node._rim then node._rim:SetVertexColor(0.86, 0.68, 0.32, 1) end
-                if node._glow then node._glow:SetVertexColor(0.96, 0.78, 0.34, 0.24) end
+            node._tx, node._ty, node._tz = tx, ty, tz
+            if not samePeer then
+                node._sx, node._sy, node._sz = tx, ty, tz
             end
+            node._cr, node._cg, node._cb = cr, cg, cb
+
+            if node._glow then node._glow:SetVertexColor(cr, cg, cb, 0.34) end
+            if node._rays then node._rays:SetVertexColor(cr, cg, cb, 0.72) end
+            if node._icon then
+                node._icon:SetVertexColor(math.min(1, cr + 0.22), math.min(1, cg + 0.22), math.min(1, cb + 0.22), 0.96)
+            end
+            if node._core then
+                node._core:SetVertexColor(math.min(1, cr * 0.35 + 0.65), math.min(1, cg * 0.35 + 0.65), math.min(1, cb * 0.35 + 0.65), 1.0)
+            end
+            if node._bnetHalo then
+                node._bnetHalo:SetShown(p.via == "bnet")
+            end
+
+            node._name:SetTextColor(math.min(1, cr * 0.45 + 0.55), math.min(1, cg * 0.45 + 0.55), math.min(1, cb * 0.45 + 0.55), 1)
             node._name:SetText(p.name)
             if (p.shared or 0) > 0 then
+                node._sub:SetTextColor(0.54, 0.95, 0.68, 0.95)
                 node._sub:SetText("+" .. AS.FmtCount(p.shared))
+            elseif p.via == "bnet" then
+                node._sub:SetTextColor(0.82, 0.68, 1.0, 0.90)
+                node._sub:SetText("BNet · v" .. tostring(p.version or "?"))
             else
+                node._sub:SetTextColor(0.82, 0.78, 0.68, 0.88)
                 node._sub:SetText("v" .. tostring(p.version or "?"))
             end
             node:Show()
@@ -848,6 +1008,11 @@ function MapUI:SyncPeers()
                     if segs[s] then segs[s]:Hide() end
                 end
             end
+        end
+    end
+    if n < 3 and self.meshLines then
+        for mIdx = 1, MAX_MESH_LINES do
+            if self.meshLines[mIdx] then self.meshLines[mIdx]:Hide() end
         end
     end
 
@@ -1054,7 +1219,8 @@ function MapUI:Create(parent)
 
     local legend = holder:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     legend:SetPoint("BOTTOMLEFT", 4, 6)
-    legend:SetText("|cffffcc33Gold:|r Shared   |cff48ef8eGreen:|r Received   |cffb880ffPurple:|r Battle.net   |cff73c2ffBlue:|r Syncing")
+    legend:SetTextColor(0.86, 0.78, 0.60, 0.95)
+    legend:SetText("|cffffd966Wisps:|r Session-locked ally colors   |cffb88cffHalo:|r Battle.net   |cff90c8ffClick wisp:|r Request sync")
 
     local okBtn, pingBtn = pcall(CreateFrame, "Button", nil, holder, "UIPanelButtonTemplate")
     if not okBtn or not pingBtn then

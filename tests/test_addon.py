@@ -114,7 +114,13 @@ def make_peer(
         w.SetMaxResize = noop
         w.SetClampedToScreen = noop
         w.EnableMouse = noop
+        w.EnableMouseWheel = noop
+        w.RegisterForClicks = noop
         w.RegisterForDrag = noop
+        w.ClearFocus = noop
+        w.HasFocus = lambda _self: True
+        w.GetStringWidth = lambda _self: float(len(text_val["v"]) * 6)
+        w.SetRotation = noop
         w.StartMoving = noop
         w.StartSizing = noop
         w.StopMovingOrSizing = noop
@@ -2752,6 +2758,292 @@ def test_16_audit_v082_sync_hardening():
     print("  OK: All audit v0.8.2 + v0.8.3 F1/pill/midnight hardening checks verified!")
 
 
+def test_17_v100_ui_lookup_wisps_and_sync_abort():
+    print("[Test 17] v1.0.0 UI Overhaul (Minimap, 3-step Walkthrough, Native Options, Validity Pill, Market Lookup, Pinned Wisps & X1 Sync Abort)...")
+    t_now = 1766600000
+
+    # 1) Mid-Sync Full Scan Abort (X1) + Post-Full-Scan Sold-Out Snapshot Floor + Silent applied==0 FX
+    chan_peers = {}
+
+    def chan_bus(sender_name, prefix, raw_bytes, dist, target):
+        for _pname, dst in chan_peers.items():
+            if dist == "CHANNEL" and prefix == "AucEzSync":
+                dst["deliver_bytes"](sender_name, prefix, raw_bytes, dist, target)
+
+    req = make_peer("Buyer", now_ts=t_now, channel_bus=chan_bus)
+    snd = make_peer("Helper", now_ts=t_now, channel_bus=chan_bus)
+    chan_peers["Buyer"] = req
+    chan_peers["Helper"] = snd
+
+    # Wire Auctionator FullScan EventBus on Buyer
+    req_g = req["lua"].globals()
+    req_g.Auctionator.EventBus = req["lua"].table()
+    req_g.Auctionator.FullScan = req["lua"].table(
+        Events=req["lua"].table(
+            ScanStart="full_scan_start",
+            ScanComplete="full_scan_complete",
+            ScanFailed="full_scan_failed",
+        )
+    )
+    req["lua"].execute("""
+        local listeners = {}
+        Auctionator.EventBus.Register = function(_self, obj, evs)
+            for _, ev in ipairs(evs) do
+                listeners[ev] = listeners[ev] or {}
+                table.insert(listeners[ev], obj)
+            end
+        end
+        _TriggerAucEvent = function(ev)
+            for _, l in ipairs(listeners[ev] or {}) do
+                l:ReceiveEvent(ev)
+            end
+        end
+    """)
+
+    for p in (req, snd):
+        p["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+        p["fire_event"]("PLAYER_LOGIN")
+        p["run_timers"](5.0)
+        p["ns"].Transport.activeEncoding = "8bit"
+
+    # Helper has 2,200 items scanned 45 minutes ago (including sold-out item #99999)
+    old_min = (t_now - 2700) // 60
+    helper_recs = [{"id": 50000 + i, "price": 1200 + i, "qty": 2, "min": old_min, "keyKind": 0, "keyExtra": None} for i in range(2199)]
+    helper_recs.append({"id": 99999, "price": 88888, "qty": 1, "min": old_min, "keyKind": 0, "keyExtra": None})
+    snd["ns"].Bridge.ApplyPeerRecords(snd["ns"].Bridge, "OldScan", to_lua_records(snd["lua"], helper_recs))
+    snd["ns"].Transport.SendPresence(snd["ns"].Transport, False)
+    snd["ns"].Transport.FlushAll(snd["ns"].Transport)
+
+    # Buyer sends S1 login sync request -> Helper queues ~21 P4 packets and only bursts the first 3
+    ok_s1, s1_rid = req["ns"].Transport.RequestSync(req["ns"].Transport)
+    assert ok_s1 and s1_rid
+    req["ns"].Transport.FlushAll(req["ns"].Transport)
+    snd["run_timers"](5.0)
+    qi_before = snd["ns"].Transport.QueueInfo(snd["ns"].Transport)
+    assert qi_before.queued >= 3, f"Expected Helper to still have >=3 queued S1 packets, got {qi_before.queued}"
+
+    # Now Buyer opens AH and starts a Full Scan mid-receive!
+    req["fire_event"]("AUCTION_HOUSE_SHOW")
+    req_g._TriggerAucEvent("full_scan_start")
+    req["ns"].Transport.FlushAll(req["ns"].Transport)
+
+    # Verify Buyer sent X1,<tag>,<s1_rid> and Helper immediately purged ALL remaining queued S1 reply packets!
+    x1_prefix = f"X1,{req['ns'].MarketTag(req['ns'])},{s1_rid},1".encode("latin-1")
+    assert any(m[1] == x1_prefix for m in req["state"]["sent_messages"]), "Buyer did not emit X1 abort on Full Scan start!"
+    qi_after = snd["ns"].Transport.QueueInfo(snd["ns"].Transport)
+    assert qi_after.queued == 0, f"Helper failed to abort queued S1 packets on X1! remaining={qi_after.queued}"
+
+    # Buyer completes Full Scan (items 50000..50100 at fresh prices, item #99999 is SOLD OUT / absent)
+    scan_input = req["lua"].table()
+    for i in range(100):
+        row = req["lua"].table(price=2500 + i, available=3)
+        scan_input[str(50000 + i)] = req["lua"].table_from([row])
+    req_g.Auctionator.Database.ProcessScan(req_g.Auctionator.Database, scan_input)
+    req["run_timers"](0.2)
+    req_g._TriggerAucEvent("full_scan_complete")
+
+    # Simulate a late in-flight stale packet from an older v0.8.x peer containing sold-out #99999 (45m old)
+    fx_popups = []
+    req_g._py_fx = lambda dir_, peer_, kind_, cnt_: fx_popups.append((str(dir_), str(kind_), int(cnt_ or 0)))
+    req["lua"].execute('AuctionatorEzSync:RegisterCallback("NET_FX", function(d, p, k, c) _py_fx(d, p or "", k or "", c or 0) end)')
+    stale_pkt, _ = snd["ns"].Codec.PackBitstreamP4(
+        to_lua_records(snd["lua"], [{"id": 99999, "price": 88888, "qty": 1, "min": old_min, "keyKind": 0, "keyExtra": None},
+                                    {"id": 50001, "price": 999, "qty": 1, "min": old_min, "keyKind": 0, "keyExtra": None}]),
+        req["ns"].MarketTag(req["ns"]), "old1", "8bit", 254
+    )
+    req["deliver_bytes"]("LegacyPeer", "AucEzSync", stale_pkt[1].encode("latin-1"), "CHANNEL", 5)
+    assert req["auc_db"]["99999"] is None, "Sold-out stale item #99999 leaked into DB after fresh local Full Scan!"
+    assert req["auc_db"]["50001"].m == 2501, f"Freshly scanned item 50001 overwritten! got {req['auc_db']['50001'].m}"
+    assert not any(d == "rx" and c > 0 for d, _k, c in fx_popups), f"applied==0 packet fired fake +N NET_FX: {fx_popups}"
+
+    # 2) Sync Globe Session-Pinned Wisps & Matching Player-Colored Leylines
+    gp = make_peer("Cartographer", now_ts=t_now)
+    gp["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    gp["fire_event"]("PLAYER_LOGIN")
+    gns = gp["ns"]
+    line_colors = {}
+    for idx_p, nm in enumerate(["Zara", "Alpha", "Mads", "Kel"]):
+        gns.Transport.peers[nm] = gp["lua"].table(
+            name=nm, version="1.0.0", enc="8bit", items=500, shared=10, lastSeen=t_now - idx_p * 10, via="channel"
+        )
+    gns.UI.Show(gns.UI)
+    for slot_i in range(1, 5):
+        seg1 = gns.MapUI.peerLinks[slot_i][1]
+        seg1.SetColorTexture = (lambda si: lambda _s, r, g, b, _a=1.0: line_colors.__setitem__(si, (round(float(r), 3), round(float(g), 3), round(float(b), 3))))(slot_i)
+    gns.MapUI.SyncPeers(gns.MapUI)
+    gns.MapUI.RenderSphere(gns.MapUI, 0)
+
+    initial_slots = {}
+    initial_colors = {}
+    for slot in range(1, 5):
+        nd = gns.MapUI.peerNodes[slot]
+        nm = nd._peer.name
+        initial_slots[slot] = nm
+        initial_colors[nm] = (round(float(nd._cr), 3), round(float(nd._cg), 3), round(float(nd._cb), 3))
+        assert line_colors[slot] == initial_colors[nm], (
+            f"Leyline color {line_colors[slot]} did not match player wisp color {initial_colors[nm]} for {nm}"
+        )
+    assert len(set(initial_colors.values())) == 4, f"Expected 4 distinct wisp colors, got {initial_colors}"
+
+    # Shuffle lastSeen violently as packets arrive -> slots & wisp colors MUST NOT move!
+    gns.Transport.peers["Kel"].lastSeen = t_now + 50
+    gns.Transport.peers["Mads"].lastSeen = t_now + 40
+    gns.Transport.peers["Zara"].lastSeen = t_now + 5
+    gns.MapUI.SyncPeers(gns.MapUI)
+    for slot in range(1, 5):
+        nd = gns.MapUI.peerNodes[slot]
+        nm = nd._peer.name
+        assert nm == initial_slots[slot], f"Peer jumped slots! slot {slot} was {initial_slots[slot]}, now {nm}"
+        cur_c = (round(float(nd._cr), 3), round(float(nd._cg), 3), round(float(nd._cb), 3))
+        assert cur_c == initial_colors[nm], f"Peer {nm} changed wisp color mid-session!"
+
+    # Expire Alpha offline -> released from sessionPeers
+    gp["state"]["now"] = t_now + 500
+    for nm in ("Zara", "Mads", "Kel"):
+        gns.Transport.peers[nm].lastSeen = t_now + 495
+    gns.MapUI.SyncPeers(gns.MapUI)
+    assert gns.MapUI.sessionPeers["Alpha"] is None, "Expired peer Alpha was not cleaned from sessionPeers!"
+
+    # 3) Minimap Button, 1-Time 3-Page Welcome Walkthrough (combat deferral), Native Blizzard Options & Cogwheel
+    up = make_peer("Adventurer", now_ts=t_now)
+    ug = up["lua"].globals()
+    ug.Minimap = ug.CreateFrame("Frame", "Minimap", ug.UIParent)
+    opened_cats = []
+    ug._py_open_cat = lambda cid: opened_cats.append(int(cid))
+    up["lua"].execute("""
+        Settings = {
+            RegisterVerticalLayoutCategory = function(name)
+                return { _name = name, GetID = function() return 4242 end }
+            end,
+            RegisterAddOnSetting = function(_cat, varName, varKey, tbl, _vtype, _lbl, defVal)
+                if tbl[varKey] == nil then tbl[varKey] = defVal end
+                local cbs = {}
+                return {
+                    _key = varKey,
+                    SetValueChangedCallback = function(_s, fn) table.insert(cbs, fn) end,
+                    SetValue = function(s, v)
+                        tbl[varKey] = v
+                        for _, fn in ipairs(cbs) do fn(s, v) end
+                    end,
+                    GetValue = function() return tbl[varKey] end,
+                }
+            end,
+            CreateCheckbox = function() end,
+            CreateDropdown = function() end,
+            CreateControlTextContainer = function()
+                local d = {}
+                return {
+                    Add = function(_s, v, l) table.insert(d, { value = v, label = l }) end,
+                    GetData = function() return d end,
+                }
+            end,
+            RegisterAddOnCategory = function() end,
+            OpenToCategory = function(id) _py_open_cat(id) end,
+        }
+    """)
+    up["state"]["in_combat"] = True
+    up["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    up["fire_event"]("PLAYER_LOGIN")
+    up["fire_event"]("PLAYER_ENTERING_WORLD")
+    up["run_timers"](3.0)
+    uns = up["ns"]
+    # Deferred while in combat
+    assert uns.UI.welcomeFrame is None or not uns.UI.welcomeFrame.IsShown(uns.UI.welcomeFrame), "Welcome modal popped during combat!"
+    # Leaving combat opens Step 1 of 3
+    up["state"]["in_combat"] = False
+    up["fire_event"]("PLAYER_REGEN_ENABLED")
+    wf = uns.UI.welcomeFrame
+    assert wf is not None and wf.IsShown(wf), "Welcome modal did not open after combat ended!"
+    assert "Thank You" in wf._heading.GetText(wf._heading) and "Full Scan" in wf._calloutBody.GetText(wf._calloutBody)
+    # Step 1 -> Step 2 -> Step 3 -> Hide Minimap Icon
+    wf._nextBtn.GetScript(wf._nextBtn, "OnClick")(wf._nextBtn)
+    assert "Step 2 of 3" in wf._stepLbl.GetText(wf._stepLbl)
+    wf._nextBtn.GetScript(wf._nextBtn, "OnClick")(wf._nextBtn)
+    assert "Step 3 of 3" in wf._stepLbl.GetText(wf._stepLbl)
+    assert uns.UI.minimapBtn is not None and uns.UI.minimapBtn.IsShown(uns.UI.minimapBtn) is True
+    wf._hideMiniBtn.GetScript(wf._hideMiniBtn, "OnClick")(wf._hideMiniBtn)
+    assert uns.db.seenWelcome100 is True and uns.db.settings.showMinimap is False
+    assert uns.UI.minimapBtn.IsShown(uns.UI.minimapBtn) is False
+
+    # Toolbar cleanup: scale +/- removed, Cogwheel opens native Blizzard Settings category 4242
+    uns.UI.Show(uns.UI)
+    assert uns.UI.frame._scaleLbl is None, "Scale +/- label should be removed from toolbar!"
+    assert uns.UI.frame._optBtn is not None
+    uns.UI.frame._optBtn.GetScript(uns.UI.frame._optBtn, "OnClick")(uns.UI.frame._optBtn)
+    assert opened_cats == [4242], f"Cogwheel did not open native Blizzard category 4242: {opened_cats}"
+    # Combat blocks OpenOptions cleanly
+    up["state"]["in_combat"] = True
+    assert uns.UI.OpenOptions(uns.UI) is False
+    up["state"]["in_combat"] = False
+
+    # 4) Top-Ribbon Recreated Validity Pill, Upgraded KPIs & 4th Tab Market Lookup (Neutral VS 7D + History)
+    um = uns.Metrics(uns)
+    um.dbBaselineTs = t_now - 1800  # 30m ago -> Fresh
+    um.dbBaselineOwn = False
+    um.dbBaselineItems = 8400
+    uns.UI.SelectTab(uns.UI, "kpi")
+    uns.UI.Refresh(uns.UI)
+    assert uns.UI.frame._validityPill._text.GetText(uns.UI.frame._validityPill._text) == "EzSync DB: 30m ago"
+    assert uns.UI.frame._kpiHealth._value.GetText(uns.UI.frame._kpiHealth._value) == "Fresh"
+    assert "30m ago (Synced)" in uns.UI.frame._kpiHealth._sub.GetText(uns.UI.frame._kpiHealth._sub)
+
+    # Seed items with multi-day history for Market Lookup (one +25% above 7d avg, one -20% below 7d avg)
+    ug.C_Item = up["lua"].table(
+        GetItemInfo=lambda iid: (
+            ("Black Lotus", "|cffa335ee|Hitem:13468::::::::60:::::::|h[Black Lotus]|h|r", 4, 60, 60, "Trade Goods", "Herb", 20, "", 134200)
+            if int(iid) == 13468 else
+            ("Arcanite Bar", "|cff1eff00|Hitem:12360::::::::60:::::::|h[Arcanite Bar]|h|r", 2, 60, 60, "Trade Goods", "Metal", 20, "", 134459)
+            if int(iid) == 12360 else None
+        )
+    )
+    up["auc_db"]["13468"] = up["lua"].table(
+        m=500000,
+        h=up["lua"].table(**{"10": 500000, "9": 420000, "8": 380000}),
+        l=up["lua"].table(**{"10": 470000, "9": 400000, "8": 360000}),
+        a=up["lua"].table(**{"10": 14, "9": 9, "8": 11}),
+    )
+    up["auc_db"]["12360"] = up["lua"].table(
+        m=240000,
+        h=up["lua"].table(**{"10": 250000, "9": 310000}),
+        l=up["lua"].table(**{"10": 240000, "9": 290000}),
+        a=up["lua"].table(**{"10": 32, "9": 21}),
+    )
+    up["lua"].execute("""
+        Auctionator.Database.GetMeanPrice = function(_self, dbKey, _days)
+            if dbKey == "13468" then return 400000 end -- 50g vs 40g = +25%
+            if dbKey == "12360" then return 300000 end -- 24g vs 30g = -20%
+            return nil
+        end
+        Auctionator.Database.GetPriceAge = function(_self, _dbKey) return 0 end
+        Auctionator.Database.GetPriceHistory = function(_self, dbKey)
+            if dbKey == "13468" then
+                return {
+                    { date = "01 Jan", rawDay = 10, minSeen = 470000, maxSeen = 500000, available = 14 },
+                    { date = "31 Dec", rawDay = 9,  minSeen = 400000, maxSeen = 420000, available = 9  },
+                    { date = "30 Dec", rawDay = 8,  minSeen = 360000, maxSeen = 380000, available = 11 },
+                }
+            end
+            return {}
+        end
+    """)
+
+    uns.UI.SelectTab(uns.UI, "lookup")
+    uns.UI.SetLookupQuery(uns.UI, "Black Lotus")
+    assert len(uns.UI.lookupResults) == 1, f"Expected 1 lookup match for Black Lotus, got {len(uns.UI.lookupResults)}"
+    vs7_lotus = uns.UI.lookupRows[1]._vs7.GetText(uns.UI.lookupRows[1]._vs7)
+    assert vs7_lotus == "+25%" and "|cff" not in vs7_lotus, f"Expected neutral '+25%' without color codes, got '{vs7_lotus}'"
+    assert uns.UI.histRows[1].IsShown(uns.UI.histRows[1]) is True
+    assert uns.UI.histRows[1]._date.GetText(uns.UI.histRows[1]._date) == "01 Jan"
+    assert uns.UI.histRows[1]._qty.GetText(uns.UI.histRows[1]._qty) == "x14"
+
+    # Also test falling item (-20%) is strictly neutral (no color codes) via /aez lookup slash command
+    ug.SlashCmdList.AUCTIONATOREZSYNC("lookup arcanite")
+    vs7_arc = uns.UI.lookupRows[1]._vs7.GetText(uns.UI.lookupRows[1]._vs7)
+    assert vs7_arc == "-20%" and "|cff" not in vs7_arc, f"Expected neutral '-20%' without color codes, got '{vs7_arc}'"
+
+    print("  OK: X1 sync abort, pinned wisps + colored leylines, 3-step welcome, native Options, Validity Pill, & Market Lookup verified!")
+
+
 def main():
     test_1_codec_fuzz()
     test_2_two_peer_process_scan_presence_and_kpi()
@@ -2769,7 +3061,8 @@ def main():
     test_14_preserve_real_ah_timestamps()
     test_15_tooltip_age_ah_badge_and_suffix_names()
     test_16_audit_v082_sync_hardening()
-    print("\nALL 16 TESTS PASSED.")
+    test_17_v100_ui_lookup_wisps_and_sync_abort()
+    print("\nALL 17 TESTS PASSED.")
 
 
 if __name__ == "__main__":
