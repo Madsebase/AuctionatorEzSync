@@ -25,11 +25,18 @@ local UI = {
     priceRows = {},
     lookupRows = {},
     histRows = {},
+    suggestRows = {},
+    suggestions = {},
+    suggestIdx = 0,
     lookupResults = {},
     lookupTotal = 0,
     lookupOffset = 0,
     lookupQuery = "",
-    lookupDirty = true,
+    lookupSearching = false,
+    lookupSearchSeq = 0,
+    lookupProgFrac = 0,
+    lookupProgPhase = nil,
+    lookupDirty = false,
     selectedLookupKey = nil,
     selectedHistory = nil,
     histOffset = 0,
@@ -43,6 +50,7 @@ local MAX_PEER_ROWS = 32
 local MAX_FEED_ROWS = 40
 local MAX_PRICE_ROWS = 32
 local MAX_LOOKUP_ROWS = 24
+local MAX_SUGGEST_ROWS = 8
 local MAX_HIST_ROWS = 14
 local MAX_EXPORT_ITEMS = 15000
 
@@ -931,14 +939,15 @@ function UI:SelectTab(tabKey)
     end
     if tabKey == "map" and AS.MapUI and AS.MapUI.Layout then
         AS.MapUI:Layout()
-    elseif tabKey == "lookup" and self.lookupDirty then
-        self:RunLookupSearch()
+    elseif tabKey == "lookup" then
+        self:WarmLookupIndex()
+        self:RefreshLookupView()
     end
     self:Refresh()
 end
 
 ---------------------------------------------------------------------------
--- Market Lookup search, Shift-click link insertion & fluctuation inspector
+-- Market Lookup search, autocomplete dropdown, Shift-click & history
 ---------------------------------------------------------------------------
 function UI:EnsureItemLinkHook()
     if self.linkHooked or not hooksecurefunc then return end
@@ -952,8 +961,144 @@ function UI:EnsureItemLinkHook()
         if eb.HasFocus and not eb:HasFocus() then return end
         local itemName = link:match("|h%[(.-)%]|h") or link
         eb:SetText(itemName)
+        UI:HideSuggestions()
         UI:RunLookupSearch(itemName)
     end)
+end
+
+function UI:SetSearchProgress(active, pct, label)
+    self.lookupSearching = active and true or false
+    local f = self.frame
+    if not f then return end
+    if f._searchProgBg and f._searchProgFill then
+        if active then
+            local frac = math.max(0.08, math.min(1.0, tonumber(pct) or 0.15))
+            self.lookupProgFrac = frac
+            f._searchProgBg:Show()
+            f._searchProgFill:Show()
+            local bw = (f._searchProgBg.GetWidth and f._searchProgBg:GetWidth()) or 400
+            if bw <= 10 then bw = 400 end
+            f._searchProgFill:SetWidth(math.max(12, math.floor(bw * frac)))
+        else
+            self.lookupProgFrac = 0
+            self.lookupProgPhase = nil
+            f._searchProgBg:Hide()
+            f._searchProgFill:Hide()
+        end
+    end
+    if label and f._lookupCountLbl then
+        f._lookupCountLbl:SetText(label)
+    end
+end
+
+function UI:WarmLookupIndex()
+    if not (AS.Bridge and AS.Bridge.EnsureSearchIndexAsync) then return end
+    if AS.Bridge.searchIndex and (time() - (AS.Bridge.searchIndexBuiltAt or 0)) < 120 then
+        return
+    end
+    AS.Bridge:EnsureSearchIndexAsync(function(done, total)
+        if UI.activeTab ~= "lookup" then return end
+        local f = UI.frame
+        if not (f and f:IsShown()) then return end
+        if total and total <= 400 then return end
+        local frac = (total and total > 0) and (done / total) or 0.2
+        local pct = math.floor(math.max(1, math.min(99, frac * 100)))
+        if UI.lookupSearching or (f._lookupEdit and f._lookupEdit.HasFocus and f._lookupEdit:HasFocus()) then
+            UI:SetSearchProgress(true, frac, string.format("Indexing %d%%", pct))
+        end
+    end, function()
+        if not UI.lookupSearching then
+            UI:SetSearchProgress(false, 0, "")
+        end
+        local f = UI.frame
+        if f and f:IsShown() and UI.activeTab == "lookup" then
+            local eb = f._lookupEdit
+            if eb and eb.GetText and #(eb:GetText():gsub("^%s+", ""):gsub("%s+$", "")) >= 2
+                and (not eb.HasFocus or eb:HasFocus()) and not UI.lookupSearching then
+                UI:UpdateSuggestions(eb:GetText())
+            end
+        end
+    end)
+end
+
+function UI:HideSuggestions()
+    self.suggestions = {}
+    self.suggestIdx = 0
+    local f = self.frame
+    if f and f._suggestFrame then
+        f._suggestFrame:Hide()
+    end
+end
+
+function UI:HighlightSuggestion(idx)
+    self.suggestIdx = idx or 0
+    for i = 1, MAX_SUGGEST_ROWS do
+        local row = self.suggestRows[i]
+        if row and row._selBg then
+            row._selBg:SetShown(i == self.suggestIdx)
+        end
+    end
+end
+
+function UI:UpdateSuggestions(rawQuery)
+    local f = self.frame
+    if not (f and f._suggestFrame and AS.Bridge and AS.Bridge.GetLookupSuggestions) then return end
+    local q = tostring(rawQuery or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if #q < 2 then
+        self:HideSuggestions()
+        return
+    end
+    if not AS.Bridge.searchIndex then
+        self:WarmLookupIndex()
+        self:HideSuggestions()
+        return
+    end
+    local items = AS.Bridge:GetLookupSuggestions(q, MAX_SUGGEST_ROWS)
+    self.suggestions = items or {}
+    self.suggestIdx = 0
+    if #self.suggestions == 0 then
+        f._suggestFrame:Hide()
+        return
+    end
+    local n = math.min(#self.suggestions, MAX_SUGGEST_ROWS)
+    for i = 1, MAX_SUGGEST_ROWS do
+        local row = self.suggestRows[i]
+        local s = i <= n and self.suggestions[i] or nil
+        if row then
+            if s then
+                row._item = s
+                if row._icon then row._icon:SetTexture(s.icon or TEX_QUESTION_ICON) end
+                local nameTxt = s.displayName or s.name or ("Item #" .. tostring(s.id))
+                if s.quality and QUALITY_HEX[s.quality] then
+                    nameTxt = "|cff" .. QUALITY_HEX[s.quality] .. nameTxt .. "|r"
+                end
+                row._name:SetText(nameTxt)
+                row._price:SetText(fmtMoney(s.price))
+                if row._selBg then row._selBg:Hide() end
+                row:Show()
+            else
+                row._item = nil
+                row:Hide()
+            end
+        end
+    end
+    f._suggestFrame:SetHeight(n * 22 + 8)
+    f._suggestFrame:Show()
+end
+
+function UI:ApplySuggestion(s)
+    if not s then return end
+    local label = s.displayName or s.name or ""
+    local f = self.frame
+    if f and f._lookupEdit then
+        f._lookupEdit:SetText(label)
+        if f._lookupEdit.ClearFocus then f._lookupEdit:ClearFocus() end
+    end
+    self:HideSuggestions()
+    if s.dbKey then
+        self.selectedLookupKey = s.dbKey
+    end
+    self:RunLookupSearch(label)
 end
 
 function UI:SelectLookupItem(dbKey)
@@ -966,10 +1111,12 @@ end
 
 function UI:SetLookupQuery(queryText)
     local f = self:Create()
+    local txt = tostring(queryText or "")
     if f and f._lookupEdit then
-        f._lookupEdit:SetText(tostring(queryText or ""))
+        f._lookupEdit:SetText(txt)
     end
-    self:RunLookupSearch(queryText)
+    self:HideSuggestions()
+    self:RunLookupSearch(txt)
 end
 
 function UI:RunLookupSearch(overrideQuery)
@@ -980,12 +1127,30 @@ function UI:RunLookupSearch(overrideQuery)
         q = f._lookupEdit:GetText()
     end
     q = tostring(q or "")
+    local trimmed = q:gsub("^%s+", ""):gsub("%s+$", "")
     self.lookupQuery = q
     self.lookupDirty = false
-    if f and f._lookupCountLbl then
-        f._lookupCountLbl:SetText("Searching...")
+    self.lookupSearchSeq = (self.lookupSearchSeq or 0) + 1
+    local mySeq = self.lookupSearchSeq
+
+    -- Empty query resets cleanly to the Idle / Empty state (no auto-populated rows).
+    if trimmed == "" then
+        self.lookupResults = {}
+        self.lookupTotal = 0
+        self.lookupOffset = 0
+        self.selectedLookupKey = nil
+        self.selectedHistory = nil
+        self.histOffset = 0
+        self:SetSearchProgress(false, 0, "")
+        self:RefreshLookupView()
+        return
     end
+
+    self.lookupProgPhase = "search"
+    self:SetSearchProgress(true, 0.12, "Searching...")
+
     AS.Bridge:SearchDatabaseAsync(q, 80, function(results, total)
+        if mySeq ~= UI.lookupSearchSeq then return end
         UI.lookupResults = results or {}
         UI.lookupTotal = total or 0
         UI.lookupOffset = 0
@@ -1009,7 +1174,17 @@ function UI:RunLookupSearch(overrideQuery)
         else
             UI.selectedHistory = nil
         end
+        UI:SetSearchProgress(false)
         UI:RefreshLookupView()
+    end, function(done, total, phase)
+        if mySeq ~= UI.lookupSearchSeq then return end
+        local frac = (total and total > 0) and (done / total) or 0.25
+        local pct = math.floor(math.max(1, math.min(99, frac * 100)))
+        if phase == "index" then
+            UI:SetSearchProgress(true, frac, string.format("Indexing %d%%", pct))
+        else
+            UI:SetSearchProgress(true, frac, string.format("Searching %d%%", pct))
+        end
     end)
 end
 
@@ -1024,15 +1199,20 @@ function UI:RefreshLookupView()
     if self.lookupOffset < 0 then self.lookupOffset = 0 end
 
     local trimmed = (self.lookupQuery or ""):gsub("^%s+", ""):gsub("%s+$", "")
-    if f._lookupCountLbl then
-        if #results == 0 then
-            if trimmed == "" then
-                f._lookupCountLbl:SetText("No prices in database yet")
-            else
-                f._lookupCountLbl:SetText("0 matches")
-            end
-        elseif trimmed == "" then
-            f._lookupCountLbl:SetText(string.format("Freshest %d items", #results))
+    local isIdle = (trimmed == "")
+    local showCols = (not isIdle and #results > 0)
+
+    if f._lookupColHeaders then
+        for i = 1, #f._lookupColHeaders do
+            f._lookupColHeaders[i]:SetShown(showCols)
+        end
+    end
+
+    if f._lookupCountLbl and not self.lookupSearching then
+        if isIdle then
+            f._lookupCountLbl:SetText("")
+        elseif #results == 0 then
+            f._lookupCountLbl:SetText("0 matches")
         elseif (self.lookupTotal or 0) > #results then
             f._lookupCountLbl:SetText(string.format("Top %d of %s", #results, AS.FmtCount(self.lookupTotal)))
         else
@@ -1040,9 +1220,31 @@ function UI:RefreshLookupView()
         end
     end
 
+    if f._lookupEmptyTitle and f._lookupEmptySub then
+        if isIdle then
+            f._lookupEmptyTitle:SetText("Search Your Synced Market Database")
+            f._lookupEmptySub:SetText("Type an item name (2+ letters), choose a suggestion, or Shift-click an item from your bags or chat.")
+            f._lookupEmptyTitle:Show()
+            f._lookupEmptySub:Show()
+        elseif self.lookupSearching and #results == 0 then
+            f._lookupEmptyTitle:SetText("Searching Database...")
+            f._lookupEmptySub:SetText("Scanning synced prices for \"" .. trimmed .. "\"...")
+            f._lookupEmptyTitle:Show()
+            f._lookupEmptySub:Show()
+        elseif #results == 0 then
+            f._lookupEmptyTitle:SetText("No items found matching \"" .. trimmed .. "\"")
+            f._lookupEmptySub:SetText("Try a shorter keyword, check spelling, or run a Full Scan in Auctionator.")
+            f._lookupEmptyTitle:Show()
+            f._lookupEmptySub:Show()
+        else
+            f._lookupEmptyTitle:Hide()
+            f._lookupEmptySub:Hide()
+        end
+    end
+
     for i = 1, MAX_LOOKUP_ROWS do
         local row = self.lookupRows[i]
-        local entry = (i <= visRows) and results[self.lookupOffset + i] or nil
+        local entry = (not isIdle and i <= visRows) and results[self.lookupOffset + i] or nil
         if row then
             if entry then
                 row._entry = entry
@@ -1829,8 +2031,18 @@ function UI:Create()
         end)
         row:SetScript("OnClick", function(selfRow)
             if selfRow._dbKey then
+                local itemName = nil
+                if AS.Bridge and AS.Bridge.ResolveItemInfo and selfRow._itemID then
+                    local info = AS.Bridge:ResolveItemInfo(selfRow._itemID)
+                    if info and info.name then itemName = info.name end
+                end
                 UI:SelectTab("lookup")
-                UI:SelectLookupItem(selfRow._dbKey)
+                if itemName then
+                    UI.selectedLookupKey = selfRow._dbKey
+                    UI:SetLookupQuery(itemName)
+                else
+                    UI:SelectLookupItem(selfRow._dbKey)
+                end
             end
         end)
 
@@ -1858,6 +2070,7 @@ function UI:Create()
     searchLbl:SetText("Search DB:")
 
     local clearBtn = makeBtn(searchBar, "Clear", 48, 20, function()
+        UI:HideSuggestions()
         if f._lookupEdit then
             f._lookupEdit:SetText("")
             if f._lookupEdit.ClearFocus then f._lookupEdit:ClearFocus() end
@@ -1866,11 +2079,33 @@ function UI:Create()
     end)
     clearBtn:SetPoint("RIGHT", -6, 0)
 
+    local goBtn = makeBtn(searchBar, "Search", 54, 20, function()
+        UI:HideSuggestions()
+        if f._lookupEdit and f._lookupEdit.ClearFocus then f._lookupEdit:ClearFocus() end
+        UI:RunLookupSearch()
+    end)
+    goBtn:SetPoint("RIGHT", clearBtn, "LEFT", -4, 0)
+
     local countLbl = searchBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    countLbl:SetPoint("RIGHT", clearBtn, "LEFT", -8, 0)
-    countLbl:SetTextColor(0.80, 0.74, 0.58, 1)
+    countLbl:SetPoint("RIGHT", goBtn, "LEFT", -8, 0)
+    countLbl:SetTextColor(0.90, 0.80, 0.56, 1)
     countLbl:SetText("")
     f._lookupCountLbl = countLbl
+
+    local searchProgBg = searchBar:CreateTexture(nil, "ARTWORK")
+    searchProgBg:SetPoint("BOTTOMLEFT", 4, 2)
+    searchProgBg:SetPoint("BOTTOMRIGHT", -4, 2)
+    searchProgBg:SetHeight(3)
+    searchProgBg:SetColorTexture(0.10, 0.08, 0.06, 0.90)
+    searchProgBg:Hide()
+    local searchProgFill = searchBar:CreateTexture(nil, "OVERLAY")
+    searchProgFill:SetPoint("LEFT", searchProgBg, "LEFT", 0, 0)
+    searchProgFill:SetHeight(3)
+    searchProgFill:SetWidth(20)
+    searchProgFill:SetColorTexture(0.96, 0.78, 0.28, 1)
+    searchProgFill:Hide()
+    f._searchProgBg = searchProgBg
+    f._searchProgFill = searchProgFill
 
     local lookupEdit = CreateFrame("EditBox", "AuctionatorEzSyncLookupEdit", searchBar)
     lookupEdit:SetPoint("LEFT", searchLbl, "RIGHT", 8, 0)
@@ -1889,10 +2124,20 @@ function UI:Create()
         local txt = selfEb:GetText() or ""
         placeholder:SetShown(txt == "")
         if not userInput then return end
+        local trimmed = txt:gsub("^%s+", ""):gsub("%s+$", "")
+        if #trimmed >= 2 then
+            UI:UpdateSuggestions(txt)
+        else
+            UI:HideSuggestions()
+        end
         searchSeq = searchSeq + 1
         local mySeq = searchSeq
+        if trimmed == "" then
+            UI:RunLookupSearch("")
+            return
+        end
         if C_Timer and C_Timer.After then
-            C_Timer.After(0.18, function()
+            C_Timer.After(0.28, function()
                 if mySeq == searchSeq then
                     UI:RunLookupSearch(selfEb:GetText() or "")
                 end
@@ -1901,16 +2146,115 @@ function UI:Create()
             UI:RunLookupSearch(txt)
         end
     end)
+    lookupEdit:SetScript("OnKeyDown", function(_, key)
+        if not (f._suggestFrame and f._suggestFrame:IsShown() and #UI.suggestions > 0) then return end
+        if key == "DOWN" then
+            local nextIdx = (UI.suggestIdx or 0) + 1
+            if nextIdx > #UI.suggestions then nextIdx = 1 end
+            UI:HighlightSuggestion(nextIdx)
+        elseif key == "UP" then
+            local prevIdx = (UI.suggestIdx or 1) - 1
+            if prevIdx < 1 then prevIdx = #UI.suggestions end
+            UI:HighlightSuggestion(prevIdx)
+        end
+    end)
+    lookupEdit:SetScript("OnTabPressed", function()
+        if f._suggestFrame and f._suggestFrame:IsShown() and #UI.suggestions > 0 then
+            local nextIdx = (UI.suggestIdx or 0) + 1
+            if nextIdx > #UI.suggestions then nextIdx = 1 end
+            UI:HighlightSuggestion(nextIdx)
+        end
+    end)
     lookupEdit:SetScript("OnEnterPressed", function(selfEb)
+        if f._suggestFrame and f._suggestFrame:IsShown() and UI.suggestIdx > 0 and UI.suggestions[UI.suggestIdx] then
+            searchSeq = searchSeq + 1
+            UI:ApplySuggestion(UI.suggestions[UI.suggestIdx])
+            return
+        end
+        UI:HideSuggestions()
         if selfEb.ClearFocus then selfEb:ClearFocus() end
         searchSeq = searchSeq + 1
         UI:RunLookupSearch(selfEb:GetText() or "")
     end)
     lookupEdit:SetScript("OnEscapePressed", function(selfEb)
+        if f._suggestFrame and f._suggestFrame:IsShown() then
+            UI:HideSuggestions()
+            return
+        end
         if selfEb.ClearFocus then selfEb:ClearFocus() end
+    end)
+    lookupEdit:SetScript("OnEditFocusGained", function(selfEb)
+        UI:WarmLookupIndex()
+        local txt = selfEb:GetText() or ""
+        if #(txt:gsub("^%s+", ""):gsub("%s+$", "")) >= 2 then
+            UI:UpdateSuggestions(txt)
+        end
+    end)
+    lookupEdit:SetScript("OnEditFocusLost", function()
+        if C_Timer and C_Timer.After then
+            C_Timer.After(0.15, function()
+                UI:HideSuggestions()
+            end)
+        else
+            UI:HideSuggestions()
+        end
     end)
     f._lookupEdit = lookupEdit
     self:EnsureItemLinkHook()
+
+    -- Floating autocomplete / text-suggestion dropdown below searchBar
+    local suggestFrame = CreateFrame("Frame", "AuctionatorEzSyncLookupSuggest", pageLookup, BACKDROP_TEMPLATE)
+    suggestFrame:SetPoint("TOPLEFT", searchBar, "BOTTOMLEFT", 0, -2)
+    suggestFrame:SetPoint("TOPRIGHT", searchBar, "BOTTOMRIGHT", 0, -2)
+    suggestFrame:SetHeight(MAX_SUGGEST_ROWS * 22 + 8)
+    suggestFrame:SetFrameStrata("DIALOG")
+    if suggestFrame.SetFrameLevel then suggestFrame:SetFrameLevel(40) end
+    leatherBox(suggestFrame, 0.98, 0.80, 0.64, 0.34)
+    suggestFrame:Hide()
+    f._suggestFrame = suggestFrame
+
+    for i = 1, MAX_SUGGEST_ROWS do
+        local sRow = CreateFrame("Button", nil, suggestFrame)
+        sRow:SetPoint("TOPLEFT", 5, -4 - (i - 1) * 22)
+        sRow:SetPoint("TOPRIGHT", -5, -4 - (i - 1) * 22)
+        sRow:SetHeight(21)
+        sRow:EnableMouse(true)
+
+        local sSel = sRow:CreateTexture(nil, "BACKGROUND")
+        sSel:SetAllPoints(sRow)
+        sSel:SetColorTexture(0.95, 0.78, 0.30, 0.22)
+        sSel:Hide()
+
+        local sHl = sRow:CreateTexture(nil, "HIGHLIGHT")
+        sHl:SetAllPoints(sRow)
+        sHl:SetColorTexture(1.0, 0.90, 0.60, 0.14)
+
+        local sIcon = sRow:CreateTexture(nil, "ARTWORK")
+        sIcon:SetSize(16, 16)
+        sIcon:SetPoint("LEFT", 4, 0)
+        sIcon:SetTexture(TEX_QUESTION_ICON)
+
+        local sPrice = sRow:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        sPrice:SetPoint("RIGHT", -6, 0)
+
+        local sName = sRow:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        sName:SetPoint("LEFT", sIcon, "RIGHT", 6, 0)
+        sName:SetPoint("RIGHT", sPrice, "LEFT", -8, 0)
+        if sName.SetJustifyH then sName:SetJustifyH("LEFT") end
+        if sName.SetWordWrap then sName:SetWordWrap(false) end
+        sName:SetTextColor(1.0, 0.94, 0.80, 1)
+
+        sRow:SetScript("OnClick", function(selfRow)
+            if selfRow._item then
+                searchSeq = searchSeq + 1
+                UI:ApplySuggestion(selfRow._item)
+            end
+        end)
+
+        sRow._selBg, sRow._icon, sRow._name, sRow._price = sSel, sIcon, sName, sPrice
+        sRow:Hide()
+        self.suggestRows[i] = sRow
+    end
 
     local lookupPane = CreateFrame("Frame", nil, pageLookup, BACKDROP_TEMPLATE)
     lookupPane:SetPoint("TOPLEFT", 14, -36)
@@ -1949,6 +2293,22 @@ function UI:Create()
     lkColAge:SetPoint("TOPRIGHT", -10, -8)
     lkColAge:SetTextColor(0.76, 0.66, 0.46, 1)
     lkColAge:SetText("AGE")
+    f._lookupColHeaders = { lkColItem, lkColPrice, lkColAvg, lkColTrend, lkColAge }
+
+    local lkEmptyTitle = lookupPane:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    lkEmptyTitle:SetPoint("CENTER", lookupPane, "CENTER", 0, 10)
+    lkEmptyTitle:SetTextColor(0.95, 0.84, 0.50, 1)
+    lkEmptyTitle:SetText("Search Your Synced Market Database")
+    local lkEmptySub = lookupPane:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    lkEmptySub:SetPoint("TOP", lkEmptyTitle, "BOTTOM", 0, -6)
+    lkEmptySub:SetPoint("LEFT", lookupPane, "LEFT", 28, 0)
+    lkEmptySub:SetPoint("RIGHT", lookupPane, "RIGHT", -28, 0)
+    if lkEmptySub.SetJustifyH then lkEmptySub:SetJustifyH("CENTER") end
+    if lkEmptySub.SetWordWrap then lkEmptySub:SetWordWrap(true) end
+    lkEmptySub:SetTextColor(0.80, 0.74, 0.60, 0.92)
+    lkEmptySub:SetText("Type an item name (2+ letters), choose a suggestion, or Shift-click an item from your bags or chat.")
+    f._lookupEmptyTitle = lkEmptyTitle
+    f._lookupEmptySub = lkEmptySub
 
     for i = 1, MAX_LOOKUP_ROWS do
         local row = CreateFrame("Button", nil, lookupPane)
@@ -2649,13 +3009,6 @@ function UI:ScheduleRefresh()
         self:Refresh()
     end
 end
-
-AS:RegisterCallback("STATS_UPDATED", function()
-    UI.lookupDirty = true
-    if UI.frame and UI.frame:IsShown() and UI.activeTab == "lookup" then
-        UI:RunLookupSearch()
-    end
-end)
 
 for _, evt in ipairs({ "FEED_UPDATED", "PEERS_UPDATED", "STATS_UPDATED", "SETTINGS_CHANGED", "HOUSE_CHANGED" }) do
     AS:RegisterCallback(evt, function() UI:ScheduleRefresh() end)

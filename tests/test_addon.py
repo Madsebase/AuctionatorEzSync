@@ -3031,8 +3031,33 @@ def test_17_v100_ui_lookup_wisps_and_sync_abort():
     ug.date = lambda fmt, ts=None: _dt.datetime.fromtimestamp(int(ts if ts is not None else t_now), _dt.timezone.utc).strftime(str(fmt))
 
     uns.UI.SelectTab(uns.UI, "lookup")
-    uns.UI.SetLookupQuery(uns.UI, "Black Lotus")
+    # Empty state: no auto-populated rows when not searching
+    assert len(uns.UI.lookupResults) == 0, f"Empty lookup tab should show 0 rows, got {len(uns.UI.lookupResults)}"
+    assert uns.UI.frame._lookupEmptyTitle.IsShown(uns.UI.frame._lookupEmptyTitle) is True
+    assert uns.UI.frame._lookupCountLbl.GetText(uns.UI.frame._lookupCountLbl) == ""
+    assert uns.UI.lookupRows[1].IsShown(uns.UI.lookupRows[1]) is False
+
+    # Autocomplete suggestions dropdown on partial query ("bla" -> "Black Lotus")
+    uns.Bridge.EnsureSearchIndexAsync(uns.Bridge)
+    sugs = uns.Bridge.GetLookupSuggestions(uns.Bridge, "bla", 8)
+    assert len(sugs) == 1 and sugs[1].displayName == "Black Lotus", f"Bad suggestions for 'bla': {len(sugs)}"
+    uns.UI.UpdateSuggestions(uns.UI, "bla")
+    assert uns.UI.frame._suggestFrame.IsShown(uns.UI.frame._suggestFrame) is True
+    # Apply suggestion -> populates edit box, hides dropdown, loads results & history
+    uns.UI.ApplySuggestion(uns.UI, sugs[1])
+    assert uns.UI.frame._suggestFrame.IsShown(uns.UI.frame._suggestFrame) is False
+    assert uns.UI.frame._lookupEdit.GetText(uns.UI.frame._lookupEdit) == "Black Lotus"
     assert len(uns.UI.lookupResults) == 1, f"Expected 1 lookup match for Black Lotus, got {len(uns.UI.lookupResults)}"
+    assert uns.UI.frame._lookupEmptyTitle.IsShown(uns.UI.frame._lookupEmptyTitle) is False
+    assert uns.UI.frame._lookupCountLbl.GetText(uns.UI.frame._lookupCountLbl) == "1 match"
+    assert uns.UI.lookupSearching is False
+
+    # STATS_UPDATED must NOT trigger background re-search or flash "Searching..."
+    uns.UI.lookupSearchSeq = 777
+    uns.Fire(uns, "STATS_UPDATED")
+    assert uns.UI.lookupSearchSeq == 777, "STATS_UPDATED wrongly re-triggered Market Lookup search!"
+    assert uns.UI.frame._lookupCountLbl.GetText(uns.UI.frame._lookupCountLbl) == "1 match"
+
     vs7_lotus = uns.UI.lookupRows[1]._vs7.GetText(uns.UI.lookupRows[1]._vs7)
     assert vs7_lotus == "+25%" and "|cff" not in vs7_lotus, f"Expected neutral '+25%' without color codes, got '{vs7_lotus}'"
     assert uns.UI.histRows[1].IsShown(uns.UI.histRows[1]) is True

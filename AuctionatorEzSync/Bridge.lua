@@ -23,6 +23,11 @@ local Bridge = {
     overridesHydrated = false,
     itemInfoCache = {},     -- itemID -> { name, lower, icon, quality, link }
     itemLoadRequested = {}, -- itemID -> true
+    searchIndex = nil,      -- flat array: { dbKey, id, keyKind, keyExtra, name, baseLow, variantTag, displayName, hay, quality, icon }
+    searchIndexBuilding = false,
+    searchIndexBuiltAt = 0,
+    searchIndexWaiters = {},
+    searchIndexProgListeners = {},
 }
 AS.Bridge = Bridge
 
@@ -1039,11 +1044,13 @@ function Bridge:BuildLookupRow(dbKey, entry, adb)
     }
 end
 
-function Bridge:SearchDatabaseAsync(rawQuery, maxResults, callback)
-    if type(callback) ~= "function" then return end
-    local cap = maxResults or 80
+function Bridge:InvalidateSearchIndex()
+    self.searchIndex = nil
+    self.searchIndexBuiltAt = 0
+end
+
+local function normalizeQueryText(rawQuery)
     local q = tostring(rawQuery or "")
-    -- Extract item ID or clean bracketed name if user pasted/Shift-clicked a hyperlink.
     local linkID = tonumber(q:match("|Hitem:(%d+)"))
     local bracketName = q:match("|h%[(.-)%]|h")
     if bracketName and bracketName ~= "" then
@@ -1055,134 +1062,295 @@ function Bridge:SearchDatabaseAsync(rawQuery, maxResults, callback)
     for w in q:gmatch("%S+") do
         words[#words + 1] = w
     end
+    return q, exactID, words
+end
 
-    local function runSearch()
+function Bridge:EnsureSearchIndexAsync(onProgress, onDone)
+    local t = now()
+    if self.searchIndex and (t - (self.searchIndexBuiltAt or 0)) < 120 then
+        if onDone then onDone(self.searchIndex) end
+        return true
+    end
+    if onProgress then
+        self.searchIndexProgListeners[#self.searchIndexProgListeners + 1] = onProgress
+    end
+    if onDone then
+        self.searchIndexWaiters[#self.searchIndexWaiters + 1] = onDone
+    end
+    if self.searchIndexBuilding then
+        return false
+    end
+    self.searchIndexBuilding = true
+
+    local function finish(idx)
+        self.searchIndex = idx
+        self.searchIndexBuiltAt = now()
+        self.searchIndexBuilding = false
+        local waiters = self.searchIndexWaiters
+        self.searchIndexWaiters = {}
+        self.searchIndexProgListeners = {}
+        for i = 1, #waiters do
+            pcall(waiters[i], idx)
+        end
+    end
+
+    local function notifyProgress(done, total)
+        local listeners = self.searchIndexProgListeners
+        for i = 1, #listeners do
+            pcall(listeners[i], done, total)
+        end
+    end
+
+    local function build()
         local Auc = AS.GetAuctionator()
         local adb = Auc and Auc.Database
         local rawDb = adb and adb.db
         if type(rawDb) ~= "table" then
-            callback({}, 0)
+            finish({})
             return
         end
 
-        local matches = {}
-        local totalMatched = 0
+        local estTotal = self.lastDbCount or 0
+        if estTotal <= 0 then
+            for _ in pairs(rawDb) do estTotal = estTotal + 1 end
+            self.lastDbCount = estTotal
+        end
+        if estTotal <= 0 then estTotal = 1 end
+
+        local idx = {}
         local nIter = 0
-
-        if #words == 0 and not exactID then
-            -- Default view when query is empty: show freshest known/synced items first.
-            local seen = {}
-            for i = 1, #self.recentPrices do
-                local rp = self.recentPrices[i]
-                if rp and rp.dbKey and not seen[rp.dbKey] and rawDb[rp.dbKey] then
-                    seen[rp.dbKey] = true
-                    local row = self:BuildLookupRow(rp.dbKey, rawDb[rp.dbKey], adb)
-                    if row then matches[#matches + 1] = row end
-                end
-            end
-            for dbKey in pairs(self.localMeta) do
-                if #matches >= cap * 2 then break end
-                if not seen[dbKey] and rawDb[dbKey] then
-                    seen[dbKey] = true
-                    local row = self:BuildLookupRow(dbKey, rawDb[dbKey], adb)
-                    if row then matches[#matches + 1] = row end
-                end
-                nIter = nIter + 1
-                if nIter % 350 == 0 then AS.MaybeYield() end
-            end
-            if #matches < cap then
-                for dbKey, entry in pairs(rawDb) do
-                    if #matches >= cap then break end
-                    if not seen[dbKey] then
-                        local row = self:BuildLookupRow(dbKey, entry, adb)
-                        if row then matches[#matches + 1] = row end
-                    end
-                    nIter = nIter + 1
-                    if nIter % 350 == 0 then AS.MaybeYield() end
-                end
-            end
-            table.sort(matches, function(a, b)
-                local ta, tb = a.scanTs or 0, b.scanTs or 0
-                if ta ~= tb then return ta > tb end
-                local aa, ab = a.ageDays or 999, b.ageDays or 999
-                if aa ~= ab then return aa < ab end
-                return a.id < b.id
-            end)
-            totalMatched = #matches
-            if #matches > cap then
-                for i = #matches, cap + 1, -1 do matches[i] = nil end
-            end
-            callback(matches, totalMatched)
-            return
-        end
-
         for dbKey, entry in pairs(rawDb) do
             if type(entry) == "table" and type(entry.m) == "number" and entry.m > 0 then
                 local id, keyKind, keyExtra = Codec.ParseDBKey(dbKey)
                 if id then
+                    local info = self:ResolveItemInfo(id)
+                    local baseName = (info and info.name) or nil
+                    local variantTag = nil
+                    if keyKind == 1 then
+                        variantTag = self:ResolveSuffixName(keyExtra)
+                    elseif keyKind == 2 and keyExtra then
+                        variantTag = "ilvl " .. tostring(keyExtra)
+                    end
+                    if baseName or variantTag then
+                        local name = baseName or ("Item #" .. tostring(id))
+                        local displayName = variantTag and (name .. " " .. variantTag) or name
+                        local baseLow = (info and info.lower) or name:lower()
+                        local hay = variantTag and (baseLow .. " " .. variantTag:lower()) or baseLow
+                        idx[#idx + 1] = {
+                            dbKey = dbKey,
+                            id = id,
+                            keyKind = keyKind or 0,
+                            keyExtra = keyExtra,
+                            name = name,
+                            baseLow = baseLow,
+                            variantTag = variantTag,
+                            displayName = displayName,
+                            hay = hay,
+                            quality = info and info.quality or nil,
+                            icon = info and info.icon or nil,
+                        }
+                    end
+                end
+            end
+            nIter = nIter + 1
+            if nIter % 1200 == 0 then
+                notifyProgress(math.min(nIter, estTotal), estTotal)
+            end
+            if nIter % 400 == 0 then
+                AS.MaybeYield()
+            end
+        end
+        notifyProgress(estTotal, estTotal)
+        finish(idx)
+    end
+
+    if AS.USE_ASYNC and not coroutine.running() then
+        AS:RunAsync("lookup_index", build)
+    else
+        build()
+    end
+    return false
+end
+
+function Bridge:GetLookupSuggestions(rawQuery, maxSuggestions)
+    local cap = maxSuggestions or 8
+    local q, exactID, words = normalizeQueryText(rawQuery)
+    if (#q < 2 and not exactID) or not self.searchIndex then
+        return {}
+    end
+    local Auc = AS.GetAuctionator()
+    local rawDb = Auc and Auc.Database and Auc.Database.db
+    if type(rawDb) ~= "table" then return {} end
+
+    local dedup = (#words <= 1 and not exactID)
+    local hits = {}
+    local seenNames = {}
+    local idx = self.searchIndex
+    local n = #idx
+
+    for i = 1, n do
+        local rec = idx[i]
+        local entry = rawDb[rec.dbKey]
+        if type(entry) == "table" and type(entry.m) == "number" and entry.m > 0 then
+            local matched = false
+            local rank = 3
+            if exactID and rec.id == exactID then
+                matched = true
+                rank = 0
+            elseif #words > 0 then
+                matched = true
+                for wi = 1, #words do
+                    if not rec.hay:find(words[wi], 1, true) then
+                        matched = false
+                        break
+                    end
+                end
+                if matched then
+                    if rec.hay:sub(1, #q) == q then
+                        rank = 0
+                    elseif rec.hay:find(" " .. q, 1, true) then
+                        rank = 1
+                    else
+                        rank = 2
+                    end
+                end
+            end
+            if matched then
+                local dedupKey = dedup and rec.baseLow or rec.hay
+                local prev = seenNames[dedupKey]
+                if not prev or rank < prev.rank then
+                    local obj = {
+                        dbKey = rec.dbKey,
+                        id = rec.id,
+                        name = rec.name,
+                        variantTag = rec.variantTag,
+                        displayName = dedup and rec.name or rec.displayName,
+                        quality = rec.quality,
+                        icon = rec.icon,
+                        price = math.floor(entry.m),
+                        rank = rank,
+                    }
+                    if not prev then
+                        seenNames[dedupKey] = obj
+                        hits[#hits + 1] = obj
+                    else
+                        for hi = 1, #hits do
+                            if hits[hi] == prev then
+                                hits[hi] = obj
+                                seenNames[dedupKey] = obj
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    table.sort(hits, function(a, b)
+        if a.rank ~= b.rank then return a.rank < b.rank end
+        if #a.displayName ~= #b.displayName then return #a.displayName < #b.displayName end
+        return a.displayName < b.displayName
+    end)
+
+    if #hits > cap then
+        for i = #hits, cap + 1, -1 do hits[i] = nil end
+    end
+    return hits
+end
+
+function Bridge:SearchDatabaseAsync(rawQuery, maxResults, callback, onProgress)
+    if type(callback) ~= "function" then return end
+    local cap = maxResults or 80
+    local q, exactID, words = normalizeQueryText(rawQuery)
+
+    -- Empty query must never auto-populate results or scan the DB.
+    if #words == 0 and not exactID then
+        callback({}, 0)
+        return
+    end
+
+    local function scanIndex(idx)
+        local function runScan()
+            local Auc = AS.GetAuctionator()
+            local adb = Auc and Auc.Database
+            local rawDb = adb and adb.db
+            if type(rawDb) ~= "table" then
+                callback({}, 0)
+                return
+            end
+
+            local candidates = {}
+            local totalMatched = 0
+            local n = #idx
+            local nIter = 0
+
+            for i = 1, n do
+                local rec = idx[i]
+                local entry = rawDb[rec.dbKey]
+                if type(entry) == "table" and type(entry.m) == "number" and entry.m > 0 then
                     local hit = false
-                    if exactID and id == exactID then
+                    if exactID and rec.id == exactID then
                         hit = true
                     else
-                        local info = self:ResolveItemInfo(id)
-                        local baseLow = info and info.lower
-                        local sufLow = nil
-                        if keyKind == 1 then
-                            local s = self:ResolveSuffixName(keyExtra)
-                            if s then sufLow = s:lower() end
-                        elseif keyKind == 2 and keyExtra then
-                            sufLow = "ilvl " .. tostring(keyExtra)
-                        end
-                        if baseLow or sufLow then
-                            local hay = (baseLow or ("item #" .. tostring(id))) .. (sufLow and (" " .. sufLow) or "")
-                            hit = true
-                            for wi = 1, #words do
-                                if not hay:find(words[wi], 1, true) then
-                                    hit = false
-                                    break
-                                end
+                        hit = true
+                        for wi = 1, #words do
+                            if not rec.hay:find(words[wi], 1, true) then
+                                hit = false
+                                break
                             end
                         end
                     end
                     if hit then
                         totalMatched = totalMatched + 1
-                        if #matches < 250 then
-                            local row = self:BuildLookupRow(dbKey, entry, adb)
-                            if row then matches[#matches + 1] = row end
-                        end
+                        local exact = (rec.hay == q) and 1 or 0
+                        local pref = (rec.hay:sub(1, #q) == q) and 1 or 0
+                        local meta = self.localMeta[rec.dbKey]
+                        local ts = (meta and meta.ts) or 0
+                        candidates[#candidates + 1] = {
+                            rec = rec,
+                            entry = entry,
+                            exact = exact,
+                            pref = pref,
+                            ts = ts,
+                        }
                     end
                 end
+                nIter = nIter + 1
+                if nIter % 800 == 0 then
+                    if onProgress then pcall(onProgress, nIter, n, "search") end
+                    AS.MaybeYield()
+                end
             end
-            nIter = nIter + 1
-            if nIter % 350 == 0 then AS.MaybeYield() end
+
+            table.sort(candidates, function(a, b)
+                if a.exact ~= b.exact then return a.exact > b.exact end
+                if a.pref ~= b.pref then return a.pref > b.pref end
+                if a.ts ~= b.ts then return a.ts > b.ts end
+                if a.rec.name ~= b.rec.name then return a.rec.name < b.rec.name end
+                return a.rec.dbKey < b.rec.dbKey
+            end)
+
+            local take = math.min(#candidates, cap)
+            local matches = {}
+            for i = 1, take do
+                local c = candidates[i]
+                local row = self:BuildLookupRow(c.rec.dbKey, c.entry, adb)
+                if row then matches[#matches + 1] = row end
+            end
+            callback(matches, totalMatched)
         end
 
-        table.sort(matches, function(a, b)
-            local aExact = (a.fullLower == q) and 1 or 0
-            local bExact = (b.fullLower == q) and 1 or 0
-            if aExact ~= bExact then return aExact > bExact end
-            local aPref = (a.fullLower:sub(1, #q) == q) and 1 or 0
-            local bPref = (b.fullLower:sub(1, #q) == q) and 1 or 0
-            if aPref ~= bPref then return aPref > bPref end
-            local ta, tb = a.scanTs or 0, b.scanTs or 0
-            if ta ~= tb then return ta > tb end
-            local aa, ab = a.ageDays or 999, b.ageDays or 999
-            if aa ~= ab then return aa < ab end
-            if a.name ~= b.name then return a.name < b.name end
-            return a.dbKey < b.dbKey
-        end)
-
-        if #matches > cap then
-            for i = #matches, cap + 1, -1 do matches[i] = nil end
+        if AS.USE_ASYNC and not coroutine.running() then
+            AS:RunAsync("lookup_search", runScan)
+        else
+            runScan()
         end
-        callback(matches, totalMatched)
     end
 
-    if AS.USE_ASYNC and not coroutine.running() then
-        AS:RunAsync("lookup_search", runSearch)
-    else
-        runSearch()
-    end
+    self:EnsureSearchIndexAsync(function(done, total)
+        if onProgress then pcall(onProgress, done, total, "index") end
+    end, scanIndex)
 end
 
 function Bridge:GetItemHistorySummary(dbKey)
