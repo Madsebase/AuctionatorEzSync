@@ -784,6 +784,7 @@ function MapUI:SyncPeers()
     for pName in pairs(self.sessionPeers) do
         if not aliveMap[pName] then
             self.sessionPeers[pName] = nil
+            self.linkFlash[pName] = nil
         end
     end
 

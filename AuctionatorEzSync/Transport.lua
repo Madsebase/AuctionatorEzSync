@@ -80,6 +80,7 @@ local lastPriceRxAt = 0
 local lastAutoSyncAt = {}
 local pendingAutoSync = {}
 local s1Answered = {}
+local s1Requesters = {}    -- rid -> { senderKey = string, at = clock() }
 local autoSyncTicker = nil
 local singleBuf = {}
 local singlePending = false
@@ -311,6 +312,9 @@ local function pruneCaches()
     end
     for rid, at in pairs(abortedRids) do
         if (c - at) > 180 then abortedRids[rid] = nil end
+    end
+    for rid, entry in pairs(s1Requesters) do
+        if (c - entry.at) > 180 then s1Requesters[rid] = nil end
     end
     for k, po in pairs(pendingOutliers) do
         if (t - (po.ts or 0)) > 600 then pendingOutliers[k] = nil end
@@ -1768,6 +1772,11 @@ local function onAddonMessage(prefix, text, dist, sender)
         local minStr, countStr = body:match("^([^,]+),([^,]+)$")
         handleInboundFullMeta(sender, rid, minStr, countStr)
     elseif kind == "X1" then
+        local owner = s1Requesters[rid]
+        local senderKey = normName(sender)
+        if not owner or not senderKey or owner.senderKey ~= senderKey then
+            return
+        end
         local dropped = dropQueuedReplies(rid)
         if dropped > 0 then
             AS:Debug(string.format("Aborted %d queued sync packets for %s (%s).", dropped, tostring(sender), tostring(rid)))
@@ -1775,9 +1784,12 @@ local function onAddonMessage(prefix, text, dist, sender)
         end
     elseif kind == "S1" then
         AS:Fire("NET_FX", "rx", sender, "S1", 0)
+        local senderKey = normName(sender)
+        if senderKey and rid then
+            s1Requesters[rid] = { senderKey = senderKey, at = clock() }
+        end
         if pausedReason() or answeredRids[rid] or hasChannelPriceQueued() then return end
         local sinceStr, digest = body:match("^([^,]+),(.*)$")
-        local senderKey = normName(sender)
         local function handleS1()
             if pausedReason() or answeredRids[rid] then return end
             local diff, mine = nil, nil

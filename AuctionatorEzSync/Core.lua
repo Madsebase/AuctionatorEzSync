@@ -153,7 +153,6 @@ AS.defaults = {
     settings = {
         mode = "auto",        -- "auto" (BNet->Realm->Guild) | "bnet" | "guild" | "off"
         showMinimap = true,
-        minimapAngle = 208,
         minimap = { hide = false },
         showAHBadge = true,
         preciseTooltipAge = true,
@@ -790,9 +789,13 @@ SlashCmdList.AUCTIONATOREZSYNC = function(msg)
     elseif cmd == "share" then
         if arg == "realm" then arg = "auto" end
         if arg == "auto" or arg == "bnet" or arg == "guild" or arg == "off" then
-            AS.db.settings.mode = arg
+            if AS.UI and AS.UI.SetSyncMode then
+                AS.UI:SetSyncMode(arg)
+            else
+                AS.db.settings.mode = arg
+                AS:Fire("SETTINGS_CHANGED")
+            end
             AS:LogFeed("Share mode set to " .. arg, "info")
-            AS:Fire("SETTINGS_CHANGED")
         else
             AS:Print("Usage: /ezsync share [auto|bnet|guild|off]")
         end

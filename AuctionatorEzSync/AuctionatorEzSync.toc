@@ -24,3 +24,4 @@ Bridge.lua
 Transport.lua
 MapUI.lua
 UI.lua
+Options.lua

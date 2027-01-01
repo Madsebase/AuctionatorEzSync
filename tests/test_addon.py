@@ -9,7 +9,7 @@ from pathlib import Path
 import lupa.lua51 as lupa
 
 ADDON_DIR = Path(__file__).resolve().parent.parent / "AuctionatorEzSync"
-LUA_FILES = ["Core.lua", "Codec.lua", "Bridge.lua", "Transport.lua", "MapUI.lua", "UI.lua"]
+LUA_FILES = ["Core.lua", "Codec.lua", "Bridge.lua", "Transport.lua", "MapUI.lua", "UI.lua", "Options.lua"]
 WOW_FORBIDDEN_8BIT = {0x00, 0x0A, 0x0D, 0x25, 0x7C}
 
 
@@ -389,6 +389,42 @@ def make_peer(
             local n = 0
             for _ in pairs(self.db) do n = n + 1 end
             return n
+        end
+    """)
+
+    # Minimal default LibStub + LibDataBroker-1.1 + LibDBIcon-1.0 stub (matches bundled Libs/ path)
+    lua.execute("""
+        do
+            local defaultLDBObjects = {}
+            local defaultLDBButtons = {}
+            local defaultLDB = {
+                NewDataObject = function(_s, objName, obj)
+                    defaultLDBObjects[objName] = obj
+                    return obj
+                end,
+            }
+            local defaultLDBIcon = {
+                Register = function(_s, objName, _obj, db)
+                    local b = CreateFrame("Button", "LibDBIcon10_" .. tostring(objName), UIParent)
+                    if db and db.hide then b:Hide() else b:Show() end
+                    defaultLDBButtons[objName] = b
+                end,
+                IsRegistered = function(_s, objName) return defaultLDBButtons[objName] ~= nil end,
+                GetMinimapButton = function(_s, objName) return defaultLDBButtons[objName] end,
+                Show = function(_s, objName)
+                    local b = defaultLDBButtons[objName]
+                    if b then b:Show() end
+                end,
+                Hide = function(_s, objName)
+                    local b = defaultLDBButtons[objName]
+                    if b then b:Hide() end
+                end,
+            }
+            LibStub = function(libName, _silent)
+                if libName == "LibDataBroker-1.1" then return defaultLDB end
+                if libName == "LibDBIcon-1.0" then return defaultLDBIcon end
+                return nil
+            end
         end
     """)
 
@@ -3048,6 +3084,149 @@ def test_17_v100_ui_wisps_and_sync_abort():
     print("  OK: X1 sync abort, pinned wisps + colored leylines, 3-step welcome, native Options, Validity Pill & LibDBIcon verified!")
 
 
+def test_18_audit_v100_hardening():
+    print("Test 18: v1.0.0 audit hardening (X1 sender auth, parallel slice abort, ScanFailed resume, F1 supersede, modeSetting sync, linkFlash prune)")
+    t_now = 1766490000
+
+    # #1 & #3a: Channel X1 ignores third-party spoofing and aborts parallel ranked slices (rid.."r0", rid.."r1") for real requester
+    p = make_peer("Sender", now_ts=t_now)
+    p["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    p["fire_event"]("PLAYER_LOGIN")
+    p["run_timers"](4.0)
+    ns = p["ns"]
+    tag = ns.MarketTag(ns)
+    ns.Transport.ClearQueue(ns.Transport)
+
+    # Bob registers ownership of rid "r_auth" via S1 (empty body still records requester even before async reply)
+    p["deliver_bytes"]("Bob", "AucEzSync", f"S1,{tag},r_auth,0,0".encode("latin-1"), "CHANNEL", 5)
+    ns.Transport.Enqueue(ns.Transport, f"P4,{tag},8,abc,r_auth,x", p["lua"].table(replyTo="r_auth"))
+    ns.Transport.Enqueue(ns.Transport, f"P4,{tag},8,abc,r_auth,y", p["lua"].table(replyTo="r_authr0"))
+    ns.Transport.Enqueue(ns.Transport, f"P4,{tag},8,abc,r_auth,z", p["lua"].table(replyTo="r_authr1"))
+    assert ns.Transport.QueueInfo(ns.Transport).queued == 3
+
+    # Griefer tries to cancel Bob's sync -> MUST be ignored!
+    p["deliver_bytes"]("Griefer", "AucEzSync", f"X1,{tag},r_auth,1".encode("latin-1"), "CHANNEL", 5)
+    assert ns.Transport.QueueInfo(ns.Transport).queued == 3, "Third-party X1 spoof dropped Bob's queued sync packets!"
+
+    # Bob (real requester) sends X1 -> drops base rid AND ranked slices r0/r1!
+    p["deliver_bytes"]("Bob", "AucEzSync", f"X1,{tag},r_auth,1".encode("latin-1"), "CHANNEL", 5)
+    assert ns.Transport.QueueInfo(ns.Transport).queued == 0, "Legitimate X1 did not drop base + parallel slice replies!"
+
+    # #3b: ScanFailed after ScanStart abort clears abortedSyncOnScan and schedules peer sync (emits S1)
+    p_sf = make_peer("Scanner", now_ts=t_now)
+    sg = p_sf["lua"].globals()
+    p_sf["lua"].execute("""
+        _sf_cb = nil
+        Auctionator.EventBus = {
+            Register = function(_self, listener, _events) _sf_cb = listener end,
+        }
+        Auctionator.FullScan = {
+            Events = {
+                ScanStart = "FS_START",
+                ScanComplete = "FS_COMPLETE",
+                ScanFailed = "FS_FAILED",
+            },
+        }
+    """)
+    p_sf["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    p_sf["fire_event"]("PLAYER_LOGIN")
+    p_sf["run_timers"](4.0)
+    sf_ns = p_sf["ns"]
+    sf_ns.Transport.peers["Ally"] = p_sf["lua"].table(name="Ally", version="1.0.0", enc="8bit", items=100, lastSeen=t_now)
+    ok_req, req_rid = sf_ns.Transport.RequestSync(sf_ns.Transport)
+    assert ok_req is True and req_rid is not None
+    p_sf["state"]["sent_messages"].clear()
+    sg._sf_cb.ReceiveEvent(sg._sf_cb, "FS_START")
+    assert sf_ns.Bridge.abortedSyncOnScan is True, "Expected abortedSyncOnScan=true after ScanStart aborted active sync!"
+    assert any(m[1].startswith(b"X1,") for m in p_sf["state"]["sent_messages"]), "Expected X1 broadcast on ScanStart!"
+    p_sf["state"]["sent_messages"].clear()
+    sg._sf_cb.ReceiveEvent(sg._sf_cb, "FS_FAILED")
+    assert sf_ns.Bridge.abortedSyncOnScan is False, "ScanFailed did not clear abortedSyncOnScan!"
+    p_sf["run_timers"](10.0)
+    assert any(m[1].startswith(b"S1,") for m in p_sf["state"]["sent_messages"]), "ScanFailed did not resume peer sync with S1!"
+
+    # #3c: Newer non-slice F1 supersedes stale S1 queue; slice-reply F1 does NOT
+    p_f1 = make_peer("Responder", now_ts=t_now)
+    p_f1["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    p_f1["fire_event"]("PLAYER_LOGIN")
+    p_f1["run_timers"](4.0)
+    f1_ns = p_f1["ns"]
+    f1_tag = f1_ns.MarketTag(f1_ns)
+    f1_ns.Metrics(f1_ns).dbBaselineTs = t_now - 3600
+    f1_ns.Transport.ClearQueue(f1_ns.Transport)
+    f1_ns.Transport.Enqueue(f1_ns.Transport, f"P4,{f1_tag},8,abc,r_old,x", p_f1["lua"].table(replyTo="r_old"))
+    newer_min = f1_ns.Codec.B36((t_now - 60) // 60)
+    cnt_36 = f1_ns.Codec.B36(500)
+    # Slice-reply F1 (rid ends in r0) must NOT cancel queued S1 replies
+    p_f1["deliver_bytes"]("Sibling", "AucEzSync", f"F1,{f1_tag},sib1r0,{newer_min},{cnt_36}".encode("latin-1"), "CHANNEL", 5)
+    assert f1_ns.Transport.QueueInfo(f1_ns.Transport).queued == 1, "Slice-reply F1 wrongly dropped queued S1 reply!"
+    # Non-slice F1 newer than myBaseTs + 60 MUST supersede queued S1 replies
+    p_f1["deliver_bytes"]("FreshPeer", "AucEzSync", f"F1,{f1_tag},fresh1,{newer_min},{cnt_36}".encode("latin-1"), "CHANNEL", 5)
+    assert f1_ns.Transport.QueueInfo(f1_ns.Transport).queued == 0, "Newer non-slice F1 did not supersede stale S1 queue!"
+
+    # #2: Changing mode via /aez toolbar button or /ezsync share updates Blizzard Options modeSetting
+    p_opt = make_peer("ModeSyncer", now_ts=t_now)
+    p_opt["lua"].execute("""
+        Settings = {
+            RegisterVerticalLayoutCategory = function(name)
+                return { _name = name, GetID = function() return 9001 end }
+            end,
+            RegisterAddOnSetting = function(_cat, _varName, varKey, tbl, _vtype, _lbl, defVal)
+                if tbl[varKey] == nil then tbl[varKey] = defVal end
+                local cbs = {}
+                return {
+                    SetValueChangedCallback = function(_s, fn) table.insert(cbs, fn) end,
+                    SetValue = function(s, v)
+                        tbl[varKey] = v
+                        for _, fn in ipairs(cbs) do fn(s, v) end
+                    end,
+                    GetValue = function() return tbl[varKey] end,
+                }
+            end,
+            CreateCheckbox = function() end,
+            CreateDropdown = function() end,
+            CreateControlTextContainer = function()
+                local d = {}
+                return {
+                    Add = function(_s, v, l) table.insert(d, { value = v, label = l }) end,
+                    GetData = function() return d end,
+                }
+            end,
+            RegisterAddOnCategory = function() end,
+        }
+    """)
+    p_opt["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    p_opt["fire_event"]("PLAYER_LOGIN")
+    o_ns = p_opt["ns"]
+    o_ns.UI.Show(o_ns.UI)
+    assert o_ns.UI.modeSetting is not None, "Expected UI.modeSetting to be saved during RegisterSettingsPanel!"
+    assert o_ns.UI.modeSetting.GetValue(o_ns.UI.modeSetting) == "auto"
+    g_btn = o_ns.UI.frame._modeBtns.guild
+    g_btn.GetScript(g_btn, "OnClick")(g_btn)
+    assert o_ns.db.settings.mode == "guild"
+    assert o_ns.UI.modeSetting.GetValue(o_ns.UI.modeSetting) == "guild", "Toolbar Guild click did not update modeSetting!"
+    p_opt["lua"].globals().SlashCmdList.AUCTIONATOREZSYNC("share bnet")
+    assert o_ns.db.settings.mode == "bnet"
+    assert o_ns.UI.modeSetting.GetValue(o_ns.UI.modeSetting) == "bnet", "/ezsync share bnet did not update modeSetting!"
+    assert o_ns.db.settings.minimapAngle is None, "Deprecated minimapAngle should be removed from defaults!"
+
+    # #6: MapUI.linkFlash pruned when peer expires offline
+    p_map = make_peer("FlashPruner", now_ts=t_now)
+    p_map["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    p_map["fire_event"]("PLAYER_LOGIN")
+    m_ns = p_map["ns"]
+    m_ns.Transport.peers["Alpha"] = p_map["lua"].table(name="Alpha", version="1.0.0", enc="8bit", items=100, lastSeen=t_now)
+    m_ns.UI.Show(m_ns.UI)
+    m_ns.MapUI.SyncPeers(m_ns.MapUI)
+    m_ns.MapUI.linkFlash["Alpha"] = p_map["lua"].table(t0=1000.0, dur=2.0, dir="rx", r=0.5, g=0.9, b=0.7)
+    p_map["state"]["now"] = t_now + 500
+    m_ns.MapUI.SyncPeers(m_ns.MapUI)
+    assert m_ns.MapUI.sessionPeers["Alpha"] is None
+    assert m_ns.MapUI.linkFlash["Alpha"] is None, "Expired peer Alpha was not pruned from MapUI.linkFlash!"
+
+    print("  OK: X1 auth + parallel slices, ScanFailed resume, F1 supersede, modeSetting sync & linkFlash prune verified!")
+
+
 def main():
     test_1_codec_fuzz()
     test_2_two_peer_process_scan_presence_and_kpi()
@@ -3066,7 +3245,8 @@ def main():
     test_15_tooltip_age_ah_badge_and_suffix_names()
     test_16_audit_v082_sync_hardening()
     test_17_v100_ui_wisps_and_sync_abort()
-    print("\nALL 17 TESTS PASSED.")
+    test_18_audit_v100_hardening()
+    print("\nALL 18 TESTS PASSED.")
 
 
 if __name__ == "__main__":
