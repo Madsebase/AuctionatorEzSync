@@ -623,7 +623,7 @@ function AS:IsAtAuctionHouse()
     local ahFrame = rawget(_G, "AuctionHouseFrame")
     if ahFrame and ahFrame.IsShown and ahFrame:IsShown() then return true end
     if (self.ahClosedAt or 0) > 0 and (time() - self.ahClosedAt) <= 15 then return true end
-    if self.Bridge and self.Bridge.fullScanActive == true then return true end
+    if self.Bridge and ((self.Bridge.IsFullScanActive and self.Bridge:IsFullScanActive()) or self.Bridge.fullScanActive == true) then return true end
     return false
 end
 
@@ -647,6 +647,7 @@ end
 local function onAHClose()
     AS.atAuctionHouse = false
     AS.ahClosedAt = time()
+    AS:Fire("AH_CLOSED")
     if AS.atNeutralAH then
         AS.atNeutralAH = false
         AS:LogFeed("Resumed after leaving Neutral Auction House.", "info")

@@ -719,6 +719,9 @@ function UI:Create()
         UI:SelectTab("kpi")
     end)
     validityPill:SetPoint("LEFT", marketLbl, "RIGHT", 10, 0)
+    statusTxt:SetPoint("LEFT", validityPill, "RIGHT", 8, 0)
+    if statusTxt.SetJustifyH then statusTxt:SetJustifyH("RIGHT") end
+    if statusTxt.SetWordWrap then statusTxt:SetWordWrap(false) end
     validityPill:SetScript("OnEnter", function(selfPill)
         if selfPill.SetBackdropBorderColor then
             selfPill:SetBackdropBorderColor(1.0, 0.84, 0.36, 1.0)
@@ -946,7 +949,7 @@ function UI:Create()
     colAge:SetText("TIME")
 
     for i = 1, MAX_PRICE_ROWS do
-        local row = CreateFrame("Button", nil, pricePane)
+        local row = CreateFrame("Frame", nil, pricePane)
         row:SetPoint("TOPLEFT", 8, -39 - (i - 1) * 19)
         row:SetPoint("TOPRIGHT", -8, -39 - (i - 1) * 19)
         row:SetHeight(18)
@@ -1276,7 +1279,6 @@ function UI:Refresh()
         local entry = (i <= maxRows) and recent[i] or nil
         if entry then
             row._itemID = entry.id
-            row._dbKey = entry.dbKey or (AS.Codec and AS.Codec.FormatDBKey(entry.id, entry.keyKind or 0, entry.keyExtra))
             row._item:SetText(resolveItemLabel(entry))
             row._price:SetText(fmtMoney(entry.price))
             row._qty:SetText("x" .. tostring(entry.qty or 1))
@@ -1285,7 +1287,6 @@ function UI:Refresh()
             row:Show()
         else
             row._itemID = nil
-            row._dbKey = nil
             row:Hide()
         end
     end

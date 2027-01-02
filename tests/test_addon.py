@@ -3224,6 +3224,82 @@ def test_18_audit_v100_hardening():
     assert m_ns.MapUI.sessionPeers["Alpha"] is None
     assert m_ns.MapUI.linkFlash["Alpha"] is None, "Expired peer Alpha was not pruned from MapUI.linkFlash!"
 
+    # v1.0.1 audit Finding 1: future, oversized, and tiny (<25%) F1 must NOT drop queued channel replies
+    f1_ns.Metrics(f1_ns).dbBaselineTs = t_now - 3600
+    f1_ns.Metrics(f1_ns).dbBaselineItems = 39800
+    f1_ns.Transport.ClearQueue(f1_ns.Transport)
+    f1_ns.Transport.Enqueue(f1_ns.Transport, f"P4,{f1_tag},8,abc,r_keep,x", p_f1["lua"].table(replyTo="r_keep"))
+    future_min = f1_ns.Codec.B36((t_now + 86400) // 60)
+    huge_cnt = f1_ns.Codec.B36(999999)
+    tiny_cnt = f1_ns.Codec.B36(30)
+    p_f1["deliver_bytes"]("Troll", "AucEzSync", f"F1,{f1_tag},t1,{future_min},{cnt_36}".encode("latin-1"), "CHANNEL", 5)
+    p_f1["deliver_bytes"]("Troll", "AucEzSync", f"F1,{f1_tag},t2,{newer_min},{huge_cnt}".encode("latin-1"), "CHANNEL", 5)
+    p_f1["deliver_bytes"]("DeltaPal", "AucEzSync", f"F1,{f1_tag},t3,{newer_min},{tiny_cnt}".encode("latin-1"), "CHANNEL", 5)
+    assert f1_ns.Transport.QueueInfo(f1_ns.Transport).queued == 1, "Bad or tiny F1 dropped queued S1 reply!"
+
+    # v1.0.1 audit Finding 2: AH close mid-scan clears fullScanActive after 15s; 180s timeout clears without AH close
+    sf_ns.Transport.ClearQueue(sf_ns.Transport)
+    p_sf["fire_event"]("AUCTION_HOUSE_SHOW")
+    sg._sf_cb.ReceiveEvent(sg._sf_cb, "FS_START")
+    assert sf_ns.Bridge.fullScanActive is True
+    p_sf["fire_event"]("AUCTION_HOUSE_CLOSED")
+    p_sf["run_timers"](16.0)
+    assert sf_ns.Bridge.fullScanActive is False, "fullScanActive stayed stuck after AUCTION_HOUSE_CLOSED!"
+    rec_after_close = to_lua_records(p_sf["lua"], [{"id": 70001, "price": 500, "qty": 1, "min": t_now // 60, "keyKind": 0, "keyExtra": None}])
+    assert sf_ns.Bridge.ApplyPeerRecords(sf_ns.Bridge, "Helper", rec_after_close) == 1
+    p_sf["fire_event"]("AUCTION_HOUSE_SHOW")
+    sg._sf_cb.ReceiveEvent(sg._sf_cb, "FS_START")
+    p_sf["state"]["now"] = t_now + 185
+    assert sf_ns.Bridge.IsFullScanActive(sf_ns.Bridge) is False, "fullScanActive did not expire after 180s!"
+    p_sf["state"]["now"] = t_now
+
+    # v1.0.1 audit Finding 3: BNet X1 checks sender ownership + mute list and only drops that friend's BNet packets
+    p_bn = make_peer("BNetX1Host", now_ts=t_now, bnet_friends=[
+        {"name": "FriendA", "gameID": 101},
+        {"name": "FriendB", "gameID": 102},
+        {"name": "MutedPal", "gameID": 103},
+    ])
+    p_bn["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    p_bn["fire_event"]("PLAYER_LOGIN")
+    p_bn["run_timers"](4.0)
+    bn_ns = p_bn["ns"]
+    bn_tag = bn_ns.MarketTag(bn_ns)
+    bn_ns.Transport.ClearQueue(bn_ns.Transport)
+    bn_ns.Transport.Mute(bn_ns.Transport, "MutedPal", "test")
+    p_bn["deliver_bnet"](101, "AucEzSync", f"S1,{bn_tag},bnA,0,0".encode("latin-1"))
+    p_bn["deliver_bnet"](103, "AucEzSync", f"S1,{bn_tag},bnM,0,0".encode("latin-1"))
+    bn_ns.Transport.EnqueueBNet(bn_ns.Transport, 101, f"P4,{bn_tag},8,abc,bnA,x", False, "bnA")
+    bn_ns.Transport.EnqueueBNet(bn_ns.Transport, 102, f"P4,{bn_tag},8,abc,bnA,y", False, "bnA")
+    bn_ns.Transport.Enqueue(bn_ns.Transport, f"P4,{bn_tag},8,abc,bnA,z", p_bn["lua"].table(replyTo="bnA"))
+    assert bn_ns.Transport.QueueInfo(bn_ns.Transport).queued == 3
+    p_bn["deliver_bnet"](102, "AucEzSync", f"X1,{bn_tag},bnA,1".encode("latin-1"))
+    assert bn_ns.Transport.QueueInfo(bn_ns.Transport).queued == 3, "Spoofed BNet X1 from FriendB dropped FriendA's packets!"
+    p_bn["deliver_bnet"](103, "AucEzSync", f"X1,{bn_tag},bnA,1".encode("latin-1"))
+    assert bn_ns.Transport.QueueInfo(bn_ns.Transport).queued == 3, "Muted BNet X1 dropped FriendA's packets!"
+    p_bn["deliver_bnet"](101, "AucEzSync", f"X1,{bn_tag},bnA,1".encode("latin-1"))
+    assert bn_ns.Transport.QueueInfo(bn_ns.Transport).queued == 2, "Valid BNet X1 should drop ONLY FriendA's BNet packet!"
+
+    # v1.0.1 audit Finding 4: Closing welcome modal via Escape (direct Hide) persists seenWelcome100 = true
+    p_esc = make_peer("EscapeWelcome", now_ts=t_now)
+    p_esc["fire_event"]("ADDON_LOADED", "AuctionatorEzSync")
+    p_esc["fire_event"]("PLAYER_LOGIN")
+    e_ns = p_esc["ns"]
+    assert e_ns.db.seenWelcome100 is False
+    e_ns.UI.ShowWelcome(e_ns.UI, False)
+    assert e_ns.UI.welcomeFrame is not None and e_ns.UI.welcomeFrame.IsShown(e_ns.UI.welcomeFrame) is True
+    e_ns.UI.welcomeFrame.Hide(e_ns.UI.welcomeFrame)
+    assert e_ns.db.seenWelcome100 is True, "Escape-hide did not persist seenWelcome100!"
+    e_ns.UI.ShowWelcome(e_ns.UI, False)
+    assert e_ns.UI.welcomeFrame.IsShown(e_ns.UI.welcomeFrame) is False, "Welcome modal re-opened after Escape dismiss!"
+
+    # v1.0.1 audit Finding 5: SetSyncMode falls back to updating mode + firing SETTINGS_CHANGED if modeSetting.SetValue throws
+    sc_fired = []
+    p_opt["lua"].globals()._py_sc = lambda: sc_fired.append(1)
+    p_opt["lua"].execute('AuctionatorEzSync:RegisterCallback("SETTINGS_CHANGED", function() _py_sc() end)')
+    o_ns.UI.modeSetting.SetValue = p_opt["lua"].eval('function() error("settings locked") end')
+    o_ns.UI.SetSyncMode(o_ns.UI, "off")
+    assert o_ns.db.settings.mode == "off" and len(sc_fired) >= 1, "SetSyncMode swallowed error without falling back!"
+
     print("  OK: X1 auth + parallel slices, ScanFailed resume, F1 supersede, modeSetting sync & linkFlash prune verified!")
 
 

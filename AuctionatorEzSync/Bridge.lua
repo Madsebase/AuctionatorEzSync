@@ -19,6 +19,7 @@ local Bridge = {
     tooltipHooked = false,
     eventBusHooked = false,
     fullScanActive = false,
+    fullScanStartedAt = 0,
     abortedSyncOnScan = false,
     overridesHydrated = false,
 }
@@ -383,6 +384,24 @@ function Bridge:AttachTooltipHook()
     AS:Debug("Hooked Auctionator tooltip age.")
 end
 
+local function clearStuckFullScan()
+    Bridge.fullScanActive = false
+    Bridge.fullScanStartedAt = 0
+    if Bridge.abortedSyncOnScan then
+        Bridge.abortedSyncOnScan = false
+        if AS.Transport and AS.Transport.SchedulePeerSync then
+            AS.Transport:SchedulePeerSync(nil, 5.0)
+        end
+    end
+end
+
+function Bridge:IsFullScanActive()
+    if self.fullScanActive and self.fullScanStartedAt > 0 and (now() - self.fullScanStartedAt) > 180 then
+        clearStuckFullScan()
+    end
+    return self.fullScanActive == true
+end
+
 function Bridge:AttachEventBusHook()
     if self.eventBusHooked then return end
     local Auc = AS.GetAuctionator()
@@ -420,11 +439,13 @@ function Bridge:AttachEventBusHook()
         ReceiveEvent = function(_, eventName)
             if startEvents[eventName] then
                 Bridge.fullScanActive = true
+                Bridge.fullScanStartedAt = now()
                 if not AS:IsNeutralAH() and AS.Transport and AS.Transport.AbortActiveSync then
                     Bridge.abortedSyncOnScan = AS.Transport:AbortActiveSync("fullscan_start") or false
                 end
             elseif failEvents[eventName] then
                 Bridge.fullScanActive = false
+                Bridge.fullScanStartedAt = 0
                 if Bridge.abortedSyncOnScan then
                     Bridge.abortedSyncOnScan = false
                     if AS.Transport and AS.Transport.SchedulePeerSync then
@@ -433,6 +454,7 @@ function Bridge:AttachEventBusHook()
                 end
             elseif completeEvents[eventName] then
                 Bridge.fullScanActive = false
+                Bridge.fullScanStartedAt = 0
                 Bridge.abortedSyncOnScan = false
                 if not AS:IsNeutralAH() and AS.Transport and AS.Transport.AbortActiveSync then
                     AS.Transport:AbortActiveSync("fullscan_complete")
@@ -664,7 +686,7 @@ function Bridge:ApplyPeerRecords(sender, records, opts)
         return 0
     end
     local skipCheck = type(opts) == "table" and opts.trusted == true
-    if self.fullScanActive and not skipCheck then
+    if self:IsFullScanActive() and not skipCheck then
         return 0
     end
     local Auc = AS.GetAuctionator()
@@ -948,3 +970,17 @@ AS:On("PLAYER_ENTERING_WORLD", ensureAttached)
 AS:On("AUCTION_HOUSE_SHOW", ensureAttached)
 
 AS:RegisterCallback("MARKET_READY", hydrateOverrides)
+AS:RegisterCallback("AH_CLOSED", function()
+    if not Bridge.fullScanActive then return end
+    local startedAt = Bridge.fullScanStartedAt
+    local function checkClear()
+        if Bridge.fullScanActive and Bridge.fullScanStartedAt == startedAt and not AS.atAuctionHouse then
+            clearStuckFullScan()
+        end
+    end
+    if C_Timer and C_Timer.After then
+        C_Timer.After(15.0, checkClear)
+    else
+        checkClear()
+    end
+end)

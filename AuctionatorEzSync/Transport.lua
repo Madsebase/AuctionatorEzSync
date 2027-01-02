@@ -822,9 +822,28 @@ local function refillBNetTokens()
     bnetTokens = math.min(Transport.BNET_BURST, bnetTokens + dt * Transport.BNET_RATE)
 end
 
-local function dropQueuedReplies(ridOrNil)
+local function dropQueuedReplies(ridOrNil, bnetOnlyGid)
     local dropped = 0
     local droppedPrice = 0
+
+    if bnetOnlyGid ~= nil then
+        local keptBN = {}
+        for i = 1, #bnetQueue do
+            local item = bnetQueue[i]
+            if item.gameAccountID == bnetOnlyGid and matchesRid(item.replyTo, ridOrNil) then
+                dropped = dropped + 1
+                if item.isPrice then droppedPrice = droppedPrice + 1 end
+            else
+                keptBN[#keptBN + 1] = item
+            end
+        end
+        bnetQueue = keptBN
+        batchTotal = math.max(0, batchTotal - droppedPrice)
+        if #queue == 0 and #bnetQueue == 0 then
+            batchTotal, batchSent = 0, 0
+        end
+        return dropped
+    end
 
     if type(ridOrNil) == "string" and ridOrNil ~= "" then
         abortedRids[ridOrNil] = clock()
@@ -1642,19 +1661,25 @@ end
 local function handleInboundFullMeta(sender, rid, scanMinStr, countStr)
     local scanMin = Codec.N36(scanMinStr)
     local n = Codec.N36(countStr) or 0
-    if n > 0 then touchPeer(sender, { items = n }) end
-    if scanMin and scanMin > 0 and n >= 25 then
+    local tNow = now()
+    if n > 0 and n <= 250000 then touchPeer(sender, { items = n }) end
+    if scanMin and scanMin > 0 and n >= 25 and n <= 250000 then
         local peerScanTs = scanMin * 60
-        local myBaseTs = AS:FullScanBaselineAt() or 0
-        local isSliceReply = type(rid) == "string" and rid:match("r%d+$") ~= nil
-        if not isSliceReply and peerScanTs > (myBaseTs + 60) then
-            local dropped = dropQueuedReplies(nil)
-            if dropped > 0 then
-                AS:Debug(string.format("Superseded %d queued sync-reply packets due to newer F1 from %s.", dropped, tostring(sender)))
+        if peerScanTs <= (tNow + 600) and (tNow - peerScanTs) <= AS.MAX_AGE_SECONDS then
+            local myBaseTs, _, myBaseItems = AS:FullScanBaselineAt()
+            myBaseTs = myBaseTs or 0
+            myBaseItems = myBaseItems or 0
+            local isSliceReply = type(rid) == "string" and rid:match("r%d+$") ~= nil
+            if not isSliceReply and peerScanTs > (myBaseTs + 60)
+                and (myBaseItems <= 0 or n >= math.floor(myBaseItems * 0.25)) then
+                local dropped = dropQueuedReplies(nil)
+                if dropped > 0 then
+                    AS:Debug(string.format("Superseded %d queued sync-reply packets due to newer F1 from %s.", dropped, tostring(sender)))
+                end
             end
-        end
-        if AS.Bridge and AS.Bridge.OnPeerFullScanMeta then
-            AS.Bridge:OnPeerFullScanMeta(sender, peerScanTs, n)
+            if AS.Bridge and AS.Bridge.OnPeerFullScanMeta then
+                AS.Bridge:OnPeerFullScanMeta(sender, peerScanTs, n)
+            end
         end
     end
     AS:Fire("NET_FX", "rx", sender, "F1", n)
@@ -1912,6 +1937,9 @@ AS:On("PLAYER_LOGIN", function()
         presenceTicker = C_Timer.NewTicker(Transport.PRESENCE_EVERY, function()
             pruneCaches()
             Transport:SendPresence(false)
+            if AS.UI and AS.UI.UpdateMinimapButton then
+                AS.UI:UpdateMinimapButton()
+            end
         end)
         if autoSyncTicker then autoSyncTicker:Cancel() end
         autoSyncTicker = C_Timer.NewTicker(Transport.AUTO_SYNC_EVERY, function()
@@ -1985,12 +2013,16 @@ local function onBNAddonMessage(prefix, text, _, senderGameAccountID)
     -- X1 sync abort over Battle.net
     local xTag, xRid = text:match("^X1,([^,]+),([^,]+)")
     if xTag then
-        if xTag == myTag then
-            local dropped = dropQueuedReplies(xRid)
-            if dropped > 0 then
-                AS:Debug(string.format("Aborted %d queued BNet sync packets (%s).", dropped, tostring(xRid)))
-                AS:Fire("STATS_UPDATED")
-            end
+        if xTag ~= myTag then return end
+        local existingBp = Transport.bnetPeers[senderGameAccountID]
+        local peerName = (existingBp and existingBp.name) or resolveBNetSenderName(senderGameAccountID)
+        if isMe(peerName) or Transport:IsMuted(peerName) then return end
+        local owner = s1Requesters[xRid]
+        if not owner or owner.bnetID ~= senderGameAccountID then return end
+        local dropped = dropQueuedReplies(xRid, senderGameAccountID)
+        if dropped > 0 then
+            AS:Debug(string.format("Aborted %d queued BNet sync packets for %s (%s).", dropped, tostring(peerName), tostring(xRid)))
+            AS:Fire("STATS_UPDATED")
         end
         return
     end
@@ -2017,6 +2049,9 @@ local function onBNAddonMessage(prefix, text, _, senderGameAccountID)
         touchBNetPeer(senderGameAccountID, peerName)
         answeredRids[sRid] = clock()
         local senderKey = normName(peerName)
+        if senderKey and sRid then
+            s1Requesters[sRid] = { senderKey = senderKey, bnetID = senderGameAccountID, at = clock() }
+        end
         local function handleBNetS1()
             local diff, mine = computeSyncDiff(sSince, sDigest, senderKey)
             if diff and not pausedReason() then

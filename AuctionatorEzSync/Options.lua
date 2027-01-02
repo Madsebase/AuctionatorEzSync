@@ -24,8 +24,10 @@ function UI:SetSyncMode(newMode)
     if self.modeSetting and self.modeSetting.SetValue then
         local cur = self.modeSetting.GetValue and self.modeSetting:GetValue() or AS.db.settings.mode
         if cur ~= newMode then
-            pcall(self.modeSetting.SetValue, self.modeSetting, newMode)
-            return
+            local ok = pcall(self.modeSetting.SetValue, self.modeSetting, newMode)
+            if ok and AS.db.settings.mode == newMode then
+                return
+            end
         end
     end
     AS.db.settings.mode = newMode
@@ -491,5 +493,6 @@ function UI:ShowWelcome(force)
     local f = self:EnsureWelcomeModal()
     if not f then return end
     refreshWelcomePage(f)
+    if AS.db then AS.db.seenWelcome100 = true end
     f:Show()
 end
